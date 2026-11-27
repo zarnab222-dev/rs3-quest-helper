@@ -386,28 +386,6 @@
 		check("eligible: requirements not met is excluded", cdn("NOT_STARTED", false) === false);
 		check("eligible: unknown eligibility is excluded", cdn("NOT_STARTED", undefined) === false);
 
-		// Live: skill levels from the same account's profile (area task requirements).
-		window.__rs3qh.fetchRmLevels("Kiddsh_GIM", true, function (levels) {
-			var n = Object.keys(levels).length;
-			document.getElementById("results").textContent +=
-				"\nLIVE rm levels " + (n >= 28 && levels.Mining > 0 ? "OK: " + n + " skills" : "FAILED: " + JSON.stringify(levels));
-		}, function (msg) {
-			document.getElementById("results").textContent += "\nLIVE rm levels skipped: " + msg;
-		});
-
-		// Live end-to-end: fetch real statuses through the fallback chain.
-		window.__rs3qh.fetchRuneMetrics("Kiddsh_GIM", true, function (parsed) {
-			var n = Object.keys(parsed.statuses).length;
-			var canDo = Object.keys(parsed.eligible || {}).filter(function (k) {
-				return parsed.eligible[k] && parsed.statuses[k] !== "COMPLETED";
-			}).length;
-			document.getElementById("results").textContent +=
-				"\nLIVE rm sync OK: " + n + " quests" + (parsed.statuses[nn("Cook's Assistant")] === "COMPLETED" ? " (Cook's Assistant COMPLETED)" : "") +
-				", " + canDo + " can do now";
-		}, function (msg) {
-			document.getElementById("results").textContent += "\nLIVE rm sync FAILED: " + msg;
-		});
-
 		// Floor numbering: the wiki's {{FloorNumber|n}} parameter is the US
 		// convention; UK counts the ground floor separately.
 		var fl = window.__rs3qh.floorText;
@@ -899,21 +877,6 @@
 			pwq.links.some(function (l) { return l.page === "The Blood Pact"; }));
 		check("pathway: sc skill template renders in level", pwq.note === "Keep Caitlin's staff. [Level: Prayer 3]");
 
-		// Live: the real pathway page parses into hundreds of steps.
-		fetch("https://runescape.wiki/api.php?action=parse&page=Ironman_Mode%2FGuide%2FEfficient_Ironman_Pathway_Guide&prop=wikitext&format=json&origin=*")
-			.then(function (r) { return r.json(); })
-			.then(function (d) {
-				var g = window.__rs3qh.parsePathwayGuide(d.parse.wikitext["*"]);
-				var n = 0;
-				g.sections.forEach(function (s) { n += s.steps.length; });
-				document.getElementById("results").textContent +=
-					"\nLIVE pathway OK: " + g.sections.length + " sections, " + n + " steps" +
-					(n < 250 ? " (WARNING: fewer than expected)" : "");
-			})
-			.catch(function (e) {
-				document.getElementById("results").textContent += "\nLIVE pathway FAILED: " + e.message;
-			});
-
 		// Full-guide image enrichment: pull captioned step screenshots from a
 		// full walkthrough, drop chatheads/portraits, group by section.
 		var fg = window.__rs3qh.parseFullGuideImages(
@@ -967,20 +930,6 @@
 			!!tl && tl[nn("Cook's Assistant")] === 0 && tl[nn("Demon Slayer")] === 1 && tl[nn("Ritual of the Mahjarrat")] === 2);
 		check("timeline: duplicate keeps first rank", Object.keys(tl).length === 3);
 		check("timeline: no tables -> null", window.__rs3qh.parseTimelineOrder("<p>nothing</p>") === null);
-
-		// Live end-to-end: the combined quests+miniquests timeline parses
-		// into a big ranking that includes miniquests.
-		window.__rs3qh.fetchTimelineOrder(function (rank) {
-			var n = Object.keys(rank).length;
-			var notes = [];
-			notes.push(rank[nn("Cook's Assistant")] === 0 ? "Cook's Assistant #1" : "WARNING: Cook's Assistant not first");
-			notes.push(rank[nn("Sheep Shearer (miniquest)")] !== undefined ? "miniquests included" : "WARNING: miniquests missing");
-			if (n < 300) notes.push("WARNING: only " + n + " entries");
-			document.getElementById("results").textContent +=
-				"\nLIVE timeline OK: " + n + " entries (" + notes.join("; ") + ")";
-		}, function (msg) {
-			document.getElementById("results").textContent += "\nLIVE timeline FAILED: " + msg;
-		});
 
 		// Item info: recipe and shop-table parsing.
 		var rec = window.__rs3qh.parseRecipe(
@@ -1093,13 +1042,6 @@
 		check("wiki status: 429 is rate limiting", /rate-limit/.test(wsm(429)));
 		check("wiki status: 5xx is the wiki's trouble", /HTTP 503/.test(wsm(503)) && /trouble/.test(wsm(503)));
 		check("wiki status: other codes still reported", /HTTP 404/.test(wsm(404)));
-
-		// Live: the diagnostics report runs outside Alt1 and reaches the wiki.
-		window.__rs3qh.runDiagnostics(function (report) {
-			var ok = /Alt1: not detected/.test(report) && /Capture: skipped/.test(report) && /Wiki: reachable/.test(report);
-			document.getElementById("results").textContent +=
-				"\nLIVE diagnostics " + (ok ? "OK" : "FAILED:\n" + report);
-		});
 
 		// Button measurement: the highlight hugs the real dark button bar
 		// found in a crop around the OCR'd row, glyph holes and a
@@ -1349,23 +1291,91 @@
 			R.reqLabel({ skill: "Agility", level: 50, boostable: true }) === "50 Agility [B]" &&
 			R.reqLabel({ quest: "X", text: "X (partial)" }) === "X (partial)");
 
-		// Live: the real Lumbridge page through the app's own fetch.
-		R.fetchTaskSet("Lumbridge", true, function (set) {
-			var e = set.tiers.filter(function (t) { return t.name === "Easy"; })[0];
-			var ok = set.tiers.length === 4 && e && e.tasks.length >= 15 && e.tasks.every(function (t) { return t.id && t.name; });
-			document.getElementById("results").textContent +=
-				"\nLIVE tasks " + (ok ? "OK: Lumbridge " + set.tiers.map(function (t) { return t.name + " " + t.tasks.length; }).join(", ")
-					: "FAILED: " + JSON.stringify(set.tiers.map(function (t) { return [t.name, t.tasks.length]; })));
-		}, function (msg) {
-			document.getElementById("results").textContent += "\nLIVE tasks skipped (wiki unreachable): " + msg;
-		});
-
 		} catch (e) {
 			out.push("FAIL suite crashed: " + (e && e.stack ? e.stack : e));
 			failures++;
 		}
-		document.getElementById("results").textContent =
-			out.join("\n") + "\n\n" + (failures ? failures + " FAILED" : "ALL TESTS PASSED");
+		var results = document.getElementById("results");
+		results.textContent = out.join("\n") + "\n\n" + (failures ? "OFFLINE TESTS FAILED: " + failures : "OFFLINE TESTS PASSED") +
+			"\nLIVE checks running";
+
+		function live(name, request, inspect, skipUnavailable) {
+			return new Promise(request).then(function (value) {
+				var detail = inspect(value);
+				results.textContent += "\nLIVE " + name + " OK" + (detail ? ": " + detail : "");
+				return "passed";
+			}, function (error) {
+				if (!skipUnavailable) throw error;
+				results.textContent += "\nLIVE " + name + " skipped: " + error;
+				return "skipped";
+			}).catch(function (error) {
+				results.textContent += "\nLIVE " + name + " FAILED: " + error;
+				return "failed";
+			});
+		}
+
+		var api = window.__rs3qh;
+		Promise.all([
+			live("rm levels", function (ok, fail) {
+				api.fetchRmLevels("Kiddsh_GIM", true, ok, fail);
+			}, function (levels) {
+				var n = Object.keys(levels).length;
+				if (!(n >= 28 && levels.Mining > 0)) throw new Error(JSON.stringify(levels));
+				return n + " skills";
+			}, true),
+			live("rm sync", function (ok, fail) {
+				api.fetchRuneMetrics("Kiddsh_GIM", true, ok, fail);
+			}, function (parsed) {
+				var canDo = Object.keys(parsed.eligible || {}).filter(function (k) {
+					return parsed.eligible[k] && parsed.statuses[k] !== "COMPLETED";
+				}).length;
+				return Object.keys(parsed.statuses).length + " quests" +
+					(parsed.statuses[api.normName("Cook's Assistant")] === "COMPLETED" ? " (Cook's Assistant COMPLETED)" : "") +
+					", " + canDo + " can do now";
+			}),
+			live("pathway", function (ok, fail) {
+				fetch("https://runescape.wiki/api.php?action=parse&page=Ironman_Mode%2FGuide%2FEfficient_Ironman_Pathway_Guide&prop=wikitext&format=json&origin=*")
+					.then(function (r) { return r.json(); }).then(ok, fail);
+			}, function (data) {
+				var guide = api.parsePathwayGuide(data.parse.wikitext["*"]);
+				var n = guide.sections.reduce(function (sum, section) { return sum + section.steps.length; }, 0);
+				var detail = guide.sections.length + " sections, " + n + " steps";
+				if (n < 250) throw new Error(detail + " (expected at least 250 steps)");
+				return detail;
+			}),
+			live("timeline", function (ok, fail) {
+				api.fetchTimelineOrder(ok, fail);
+			}, function (rank) {
+				var n = Object.keys(rank).length;
+				var notes = [];
+				notes.push(rank[api.normName("Cook's Assistant")] === 0 ? "Cook's Assistant #1" : "WARNING: Cook's Assistant not first");
+				notes.push(rank[api.normName("Sheep Shearer (miniquest)")] !== undefined ? "miniquests included" : "WARNING: miniquests missing");
+				if (n < 300) notes.push("WARNING: only " + n + " entries");
+				return n + " entries (" + notes.join("; ") + ")";
+			}),
+			live("diagnostics", function (ok) {
+				api.runDiagnostics(ok);
+			}, function (report) {
+				if (!(/Alt1: not detected/.test(report) && /Capture: skipped/.test(report) && /Wiki: reachable/.test(report))) {
+					throw new Error(report);
+				}
+			}),
+			live("tasks", function (ok, fail) {
+				api.fetchTaskSet("Lumbridge", true, ok, fail);
+			}, function (set) {
+				var easy = set.tiers.filter(function (t) { return t.name === "Easy"; })[0];
+				var detail = "Lumbridge " + set.tiers.map(function (t) { return t.name + " " + t.tasks.length; }).join(", ");
+				if (!(set.tiers.length === 4 && easy && easy.tasks.length >= 15 && easy.tasks.every(function (t) { return t.id && t.name; }))) {
+					throw new Error(detail);
+				}
+				return detail;
+			}, true)
+		]).then(function (states) {
+			var failed = states.filter(function (s) { return s === "failed"; }).length;
+			var skipped = states.filter(function (s) { return s === "skipped"; }).length;
+			results.textContent += "\nLIVE checks complete: " + (states.length - failed - skipped) + " passed, " + failed + " failed, " + skipped + " skipped";
+			if (!failures && !failed && !skipped) results.textContent += "\nALL TESTS PASSED";
+		});
 	})();
 	</script>
 </body>
