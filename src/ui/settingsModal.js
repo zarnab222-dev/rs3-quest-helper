@@ -17,9 +17,11 @@
  *   applyAppearance          false = do not touch <html> (theme / text scale) here
  *
  * model (every field optional):
- *   companion { connected, host?, hotkeys?, tts?, version?, message? }
+ *   companion { connected, host?, hotkeys?, tts?, visionAvailable?, version?, message? }
  *             the /api/health payload also works as-is
- *             (ok + companion, hotkeysConnected, ttsAvailable)
+ *             (ok + companion, hotkeysConnected, ttsAvailable, visionAvailable)
+ *   bridgeStatus { calls, advances, avgLatencyMs, … }   the vision bridge's live counters,
+ *             shown under the companion's vision badge
  *   settings  the storage prefs object, same key names — patches use them too:
  *     theme: 'dark' | 'light' | 'black',       floors: 'uk' | 'us',
  *     appScale: 80..160 (%),                   overlayBg: 'solid' | 'off',
@@ -28,6 +30,10 @@
  *     overlayOn, assistOn, autoOn,
  *     gatherWatch,                             background backpack watcher
  *     voiceEnabled, voiceRate: 0.5..2
+ *     visionBridge,                            gemini flash screen bridge
+ *     lookaheadAutoSkip,                       tick skipped travel / prep steps on a later trigger
+ *     visionStrictMode,                        higher confidence / 2-frame agreement to advance
+ *     visionIntervalMs: 1500..6000 (step 500)
  *   (a flat model with these keys also works; floorMode is accepted for floors)
  *   hotkeys   [[keys, action]]                 overrides the default cheat sheet
  *   appKeys   [[keys, action]]                 overrides the in-window key list
@@ -83,6 +89,10 @@ const DEFAULTS = {
   gatherWatch: false,
   voiceEnabled: false,
   voiceRate: 1,
+  visionBridge: true,
+  lookaheadAutoSkip: true,
+  visionStrictMode: false,
+  visionIntervalMs: 2500,
 };
 
 function h(tag, cls, text) {
@@ -188,6 +198,7 @@ export function createSettingsModal(containerEl, handlers) {
       paintSwitch(key);
       paintArm();
       paintVoice();
+      paintVision();
     });
     c.appendChild(sw);
     switches[key] = { el: sw, word: word, row: c.parentNode };
@@ -283,8 +294,11 @@ export function createSettingsModal(containerEl, handlers) {
   const caps = h('div', 'cap-row');
   const capHotkeys = h('span', 'badge is-muted');
   const capTts = h('span', 'badge is-muted');
+  const capVision = h('span', 'badge is-muted cap-vision');
   caps.appendChild(capHotkeys);
   caps.appendChild(capTts);
+  caps.appendChild(capVision);
+  const bridgeStatsEl = h('div', 'set-hint mono bridge-set-stats hidden');
   const hotkeyTitle = h('div', 'hotkeys-title', 'global hotkeys · while the game has focus');
   const hotkeyTable = h('dl', 'hotkeys');
   const appKeyTitle = h('div', 'hotkeys-title', 'in this window · while the helper has focus');
@@ -292,6 +306,7 @@ export function createSettingsModal(containerEl, handlers) {
   secCompanion.appendChild(compLine);
   secCompanion.appendChild(compNote);
   secCompanion.appendChild(caps);
+  secCompanion.appendChild(bridgeStatsEl);
   secCompanion.appendChild(hotkeyTitle);
   secCompanion.appendChild(hotkeyTable);
   secCompanion.appendChild(appKeyTitle);
@@ -328,6 +343,14 @@ export function createSettingsModal(containerEl, handlers) {
   voiceRow.appendChild(voiceBtn);
   const voiceNote = h('div', 'set-hint hidden');
   secAuto.appendChild(voiceNote);
+  switchRow(secAuto, 'visionBridge', 'vision bridge (gemini flash)', 'reads scaled or transparent ui, non-dialogue steps and the rs3 activity tracker');
+  switchRow(secAuto, 'visionStrictMode', 'strict confidence', 'require higher confidence and 2-frame agreement before auto-advancing');
+  sliderRow(secAuto, 'visionIntervalMs', 'vision check interval', 1500, 6000, 500, function (v) { return (v / 1000).toFixed(1) + 's'; }, 'how often the bridge looks at the screen — slower saves api calls', false);
+  switches.visionStrictMode.row.classList.add('set-row-sub');
+  sliders.visionIntervalMs.input.closest('.set-row').classList.add('set-row-sub', 'set-row-vision-interval');
+  switchRow(secAuto, 'lookaheadAutoSkip', 'lookahead auto-skip', 'automatically ticks skipped travel / prep steps when you reach a later npc or chat trigger');
+  const visionNote = h('div', 'set-hint vision-note hidden');
+  secAuto.appendChild(visionNote);
 
   function paintArm() {
     ['overlayOn', 'assistOn', 'autoOn'].forEach(function (k) {
@@ -338,6 +361,7 @@ export function createSettingsModal(containerEl, handlers) {
   function companion() {
     const c = model.companion || {};
     return {
+      vision: c.visionAvailable !== undefined ? c.visionAvailable : c.vision,
       connected: c.connected !== undefined ? !!c.connected : !!(c.ok && c.companion),
       host: c.host,
       hotkeys: c.hotkeys !== undefined ? c.hotkeys : c.hotkeysConnected,
@@ -345,6 +369,20 @@ export function createSettingsModal(containerEl, handlers) {
       version: c.version,
       message: c.message,
     };
+  }
+
+  function paintVision() {
+    const comp = companion();
+    const noKey = comp.vision === false || (comp.vision === undefined && !comp.connected);
+    const off = !values.visionBridge;
+    switches.visionStrictMode.row.classList.toggle('dim', off);
+    sliders.visionIntervalMs.input.closest('.set-row').classList.toggle('dim', off);
+    sliders.visionIntervalMs.input.disabled = off;
+    visionNote.classList.toggle('hidden', !(noKey && !off));
+    visionNote.textContent = noKey && !off
+      ? (comp.connected ? '○ the companion has no gemini api key yet — the bridge stays idle until one is set.'
+        : '○ the vision bridge runs through the companion server — start it to use gemini flash.')
+      : '';
   }
 
   // the browser's own Web Speech voice: speech works without the companion
@@ -440,6 +478,22 @@ export function createSettingsModal(containerEl, handlers) {
     capTts.className = 'badge ' + (tts ? 'is-done' : 'is-bad');
     capTts.textContent = (tts ? '✓' : '✕') + ' voice (tts)';
     capTts.title = companionTts ? 'spoken by the companion server' : tts ? "spoken by this browser's built-in voice" : 'no voice available';
+    const vision = connected && !!comp.vision;
+    capVision.className = 'badge cap-vision ' + (vision ? 'is-done' : 'is-muted');
+    capVision.textContent = vision ? '✓ vision bridge · gemini flash'
+      : '○ vision bridge · ' + (connected ? 'needs api key' : 'needs companion');
+    capVision.title = vision ? 'the companion can read the game screen with gemini flash'
+      : connected ? 'set a gemini api key on the companion server to enable the vision bridge'
+        : 'the vision bridge runs through the localhost companion server';
+    const bs = model.bridgeStatus && typeof model.bridgeStatus === 'object' ? model.bridgeStatus : null;
+    const stats = [];
+    if (bs) {
+      if (typeof bs.calls === 'number') stats.push(bs.calls + ' call' + (bs.calls === 1 ? '' : 's'));
+      if (typeof bs.advances === 'number') stats.push(bs.advances + ' advance' + (bs.advances === 1 ? '' : 's'));
+      if (typeof bs.avgLatencyMs === 'number' && bs.avgLatencyMs > 0) stats.push(Math.round(bs.avgLatencyMs) + ' ms avg');
+    }
+    bridgeStatsEl.classList.toggle('hidden', !stats.length);
+    bridgeStatsEl.textContent = stats.length ? 'vision bridge · ' + stats.join(' · ') : '';
 
     clear(hotkeyTable);
     const list = Array.isArray(model.hotkeys) && model.hotkeys.length ? model.hotkeys : DEFAULT_HOTKEYS;
@@ -473,6 +527,7 @@ export function createSettingsModal(containerEl, handlers) {
     values.appScale = clamp(values.appScale, 80, 160, 100);
     values.overlayScale = clamp(values.overlayScale, 100, 200, 100);
     values.voiceRate = clamp(values.voiceRate, 0.5, 2, 1);
+    values.visionIntervalMs = Math.round(clamp(values.visionIntervalMs, 1500, 6000, 2500) / 500) * 500;
 
     paintCompanion();
     Object.keys(switches).forEach(paintSwitch);
@@ -480,6 +535,7 @@ export function createSettingsModal(containerEl, handlers) {
     Object.keys(segments).forEach(paintSegment);
     Object.keys(sliders).forEach(paintSlider);
     paintVoice();
+    paintVision();
     if (typeof model.diagReport === 'string') setDiagReport(model.diagReport);
     if (typeof model.status === 'string') setStatus(model.status);
   }

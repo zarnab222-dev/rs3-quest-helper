@@ -32,6 +32,16 @@ export function createApiClient(baseUrl = '') {
     } catch { health = null; }
     return health;
   }
+  // Companion-only bridge routes never throw: callers poll them on timers.
+  async function bridgeCall(name, opts, timeoutMs) {
+    if (!health) return { ok: false, mode: 'offline' };
+    try {
+      const value = await fetchWithTimeout(endpoint(name), opts, timeoutMs);
+      return value && typeof value === 'object' ? value : { ok: false, mode: 'error', error: 'empty response' };
+    } catch (err) {
+      return { ok: false, mode: err.status ? 'error' : 'offline', status: err.status || null, error: err.message };
+    }
+  }
   async function wikiGet(params, opts = {}) {
     const query = new URLSearchParams({ ...params, format: 'json' });
     try {
@@ -173,5 +183,9 @@ export function createApiClient(baseUrl = '') {
     saveState: ({ caches, ...state }) => fetchWithTimeout(endpoint('state'),send('PUT',state)),
     clearServerCache: () => fetchWithTimeout(endpoint('cache/clear'), { method:'POST' }),
     wikiStatusMessage, getLastWikiError: () => lastWikiError,
+    observeBridge: payload => bridgeCall('bridge/observe', send('POST', payload || {}), 14000),
+    getBridgeStatus: () => bridgeCall('bridge/status', {}, 4000),
+    resetBridge: questName => bridgeCall('bridge/reset', send('POST', { questName: questName || null }), 4000),
+    captureWindowFrame: () => bridgeCall('bridge/frame', {}, 6000),
   };
 }

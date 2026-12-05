@@ -27,16 +27,34 @@ try {
     function Read-Health {
         try { Invoke-RestMethod "$url/api/health" -TimeoutSec 1 } catch { $null }
     }
+    function Test-FreshCompanion($health) {
+        return ($health.companion -eq $true -and $health.bridgeProtocol -ge 1)
+    }
+    # An older companion without the vision bridge protocol would silently keep serving stale routes.
+    function Stop-StaleCompanion($health) {
+        $stalePid = 0
+        if ($health.companion -ne $true -or ![int]::TryParse([string]$health.pid, [ref]$stalePid) -or $stalePid -le 0) { return $false }
+        $proc = Get-Process -Id $stalePid -ErrorAction SilentlyContinue
+        if (!$proc -or $proc.ProcessName -notmatch '^node') { return $false }
+        Write-Warning "stopping outdated companion (pid $stalePid) on port $port"
+        Stop-Process -Id $stalePid -Force -ErrorAction SilentlyContinue
+        [void]$proc.WaitForExit(5000)
+        for ($i = 0; $i -lt 25 -and $null -ne (Read-Health); $i++) { Start-Sleep -Milliseconds 200 }
+        return $true
+    }
     $health = Read-Health
-    if ($health.companion -ne $true) {
+    if (!(Test-FreshCompanion $health)) {
+        if ($health.companion -eq $true -and !(Stop-StaleCompanion $health)) {
+            throw "an outdated companion is using port $port and could not be stopped. close it and retry."
+        }
         $server = Start-Process node -ArgumentList 'server/index.mjs' -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
         for ($i = 0; $i -lt 50; $i++) {
             Start-Sleep -Milliseconds 200
             $health = Read-Health
-            if ($health.companion -eq $true) { break }
+            if (Test-FreshCompanion $health) { break }
             if ($server.HasExited) { throw 'companion exited before health check passed' }
         }
-        if ($health.companion -ne $true) { throw "companion did not respond at $url" }
+        if (!(Test-FreshCompanion $health)) { throw "companion did not respond at $url" }
     }
     if (!$NoHotkeys -and !$health.hotkeysConnected) {
         $sidecar = Start-Process powershell.exe -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File server/hotkeys.ps1 -Port $port"

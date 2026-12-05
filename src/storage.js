@@ -4,7 +4,15 @@ const defaults = {
   sort: 'optimal', theme: 'dark', floors: 'us', overlayPos: 'tc', overlayBg: 'solid', overlayScale: 100,
   appScale: 100, autoArm: true, assistOn: true, autoOn: true, overlayOn: true, gatherWatch: true,
   compactMode: false, voiceEnabled: false, voiceRate: 1.1,
+  visionBridge: true, visionIntervalMs: 2500, lookaheadAutoSkip: true, visionStrictMode: false,
 };
+export const VISION_INTERVAL = Object.freeze({ min: 1500, max: 6000 });
+function clampPrefs(prefs) {
+  const ms = Number(prefs.visionIntervalMs);
+  prefs.visionIntervalMs = Number.isFinite(ms)
+    ? Math.min(VISION_INTERVAL.max, Math.max(VISION_INTERVAL.min, Math.round(ms))) : defaults.visionIntervalMs;
+  return prefs;
+}
 const dict = value => !!value && typeof value === 'object' && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
 const safe = key => typeof key === 'string' && !['__proto__','constructor','prototype'].includes(key);
 const emptyProgress = () => ({ done: {}, items: {} });
@@ -23,7 +31,7 @@ function normalize(value) {
   const caches = dict(value.caches) ? value.caches : {};
   trimGuides(caches);
   return { version: 2, updatedAt: Number(value.updatedAt) || 0,
-    prefs: { ...defaults, ...(dict(value.prefs) ? value.prefs : {}) }, progress: dict(value.progress) ? value.progress : {},
+    prefs: clampPrefs({ ...defaults, ...(dict(value.prefs) ? value.prefs : {}) }), progress: dict(value.progress) ? value.progress : {},
     queue: Array.isArray(value.queue) ? [...new Set(value.queue.filter(safe))] : [],
     notes: dict(value.notes) ? value.notes : {}, lastQuest: validTitle(value.lastQuest),
     caches };
@@ -217,7 +225,7 @@ export function createStore(apiClient) {
     init: () => initPromise ||= initialize(),
     reconnect: initialize,
     getState: () => state, getPrefs: () => state.prefs,
-    updatePrefs(patch) { state.prefs = { ...state.prefs, ...patch }; changed(); },
+    updatePrefs(patch) { state.prefs = clampPrefs({ ...state.prefs, ...patch }); changed(); },
     getProgress(title) {
       const p = owns(state.progress, title) && state.progress[title];
       return { done: dict(p?.done) ? p.done : {}, items: dict(p?.items) ? p.items : {} };

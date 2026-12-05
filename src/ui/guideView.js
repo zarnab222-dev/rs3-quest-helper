@@ -26,6 +26,11 @@
  *   onOpenNextQueued(title)
  *   onOverlayPosChange(pos)            'tc' | 'tl' | 'tr' | 'bc' | 'free'
  *   onOverlayFreePos(fx, fy)           fractions 0..1 of the game screen
+ *   onToggleVision()                   the dock "vision" toggle (gemini flash screen bridge). the
+ *                                      button only exists when this handler is wired or the model
+ *                                      carries visionOn / visionAvailable
+ *   onScanVisionNow()                  "↻ check now" in the auto-progress inspector: one frame, now
+ *   onUndoAutoAdvance(decision)        "↶ undo" on the auto reason strip; falls back to onUndo()
  *   itemPopupEl                        optional element (default: #item-popup)
  *
  * model (every field optional):
@@ -58,6 +63,22 @@
  *   nextQuest  { title, name? } | null    shown on the completion card
  *   ttsAvailable           false hides the speak button
  *   status                 one-line status message under the hero card
+ *   visionOn, visionAvailable    vision bridge state; visionAvailable false (no api key)
+ *                                disables the dock toggle unless vision is on
+ *   visionOption     { index, text, speaker? } | null   the dialogue option the vision bridge read
+ *                    off the screen. index is the 1-based number on the keycap ([2]); a 0 is
+ *                    read as 0-based. `key` (a display string) wins over index when present
+ *   lastAutoDecision { fromIdx, toIdx, source, confidence, reason, skippedCount, ts } | null
+ *                    toIdx = flat index of the step that became current (>= step count when the
+ *                    auto-advance finished the quest). the reason strip shows for 30s after ts,
+ *                    and only while that step is still the current one
+ *                    confidence 0..1 (or 0..100); source 'dialog' | 'chat' | 'vision' | 'lookahead' | …
+ *   bridgeStatus     { running, busy, calls, advances, avgLatencyMs, lastScreenType, lastReason,
+ *                      alt1?: { dialog, chat }, recentLog: [{ ts, source, confidence, reason }] } | null
+ *                    alt1.dialog / alt1.chat light the inspector's reader pills; without them the
+ *                    pills follow the assist telemetry
+ *   the five bridge fields can also be streamed with updateBridgeState(state) — same keys,
+ *   only the ones present change — without re-rendering the step list
  *
  * Step  { key?, text, links?: [{ label, page }], done?, actionType? | type?, chat?, chatSteps?,
  *         teleports?: [string | { label }], fairyCodes?: [string], combatWarning?,
@@ -91,6 +112,7 @@
  *     actions?: [{ label, onClick }] }
  *
  * returns { render(model), updateAssistTelemetry(tel), updateScanResults(results),
+ *           updateBridgeState({ bridgeStatus?, visionOption?, lastAutoDecision?, visionOn?, visionAvailable? }),
  *           showItemPopup(data), hideItemPopup(), scrollToCurrent(),
  *           openJumpBar(focusFilter?), closeJumpBar(),
  *           showQuestSwitchBanner(event, onSwitch, opts?), hideQuestSwitchBanner(),
@@ -141,6 +163,46 @@ const SCAN = {
 };
 
 const TICK_FLASH_MS = 2500;
+// how long the "⚡ auto · why" strip (and its undo) stays after an auto-advance
+const AUTO_REASON_MS = 30000;
+const BRIDGE_LOG_ROWS = 8;
+const BRIDGE_KEYS = ['bridgeStatus', 'visionOption', 'lastAutoDecision', 'visionOn', 'visionAvailable'];
+
+// source of an auto-progress observation -> short badge word
+const SOURCES = {
+  dialog: 'dialog', dialogue: 'dialog', 'alt1-dialog': 'dialog', alt1: 'dialog', assist: 'dialog',
+  chat: 'chat', chatbox: 'chat', 'alt1-chat': 'chat',
+  vision: 'vision', gemini: 'vision', bridge: 'vision', flash: 'vision',
+  lookahead: 'skip', skip: 'skip',
+  error: 'error',
+};
+
+function confPct(v) {
+  const n = Number(v);
+  if (v === null || v === undefined || v === '' || !isFinite(n)) return null;
+  return Math.max(0, Math.min(100, Math.round(n <= 1 ? n * 100 : n)));
+}
+
+function clockTime(ts) {
+  const n = Number(ts);
+  if (!isFinite(n) || n <= 0) return '';
+  const d = new Date(n);
+  function two(x) { return (x < 10 ? '0' : '') + x; }
+  return two(d.getHours()) + ':' + two(d.getMinutes()) + ':' + two(d.getSeconds());
+}
+
+function sourceWord(src) {
+  const s = lower(src);
+  return SOURCES[s] || (s ? s.slice(0, 10) : 'auto');
+}
+
+function optionKey(opt) {
+  if (!opt) return '';
+  if (opt.key !== undefined && opt.key !== null && String(opt.key) !== '') return String(opt.key);
+  const n = Number(opt.index);
+  if (!isFinite(n) || n < 0) return '';
+  return String(n < 1 ? n + 1 : n);
+}
 
 const POSITIONS = [
   ['tc', 'top'],
@@ -534,6 +596,15 @@ export function createGuideView(containerEl, handlers) {
   let upToPaint = {};
   const JUMP_AUTO_STEPS = 60;
   const canCompleteUpTo = typeof on.onCompleteUpTo === 'function';
+  // vision bridge / auto-progress: the latest of the model's fields and updateBridgeState()
+  const bridge = { bridgeStatus: null, visionOption: null, lastAutoDecision: null, visionOn: false, visionAvailable: undefined };
+  // auto decisions seen this session, newest first (merged into the inspector log)
+  let autoLog = [];
+  let reasonTimer = null;
+  // the decision whose strip was undone or expired, as decisionId()
+  let reasonGone = '';
+  // "↻ check now" was clicked and no bridge update has arrived since
+  let scanPending = false;
 
   // ---- static skeleton --------------------------------------------------
   clear(containerEl);
@@ -622,10 +693,43 @@ export function createGuideView(containerEl, handlers) {
   heroActions.appendChild(speakBtn);
   heroActions.appendChild(compactBtn);
   const heroNext = h('div', 'hero-next');
+  // vision-read dialogue option: its own slot outside the scrolling body, so a
+  // long step text can never scroll the key out of sight, and bridge updates
+  // repaint it without rebuilding the card
+  const visionCallout = h('div', 'vision-callout hidden');
+  visionCallout.setAttribute('role', 'status');
+  const vcLead = h('span', 'vision-callout-lead');
+  vcLead.appendChild(h('span', 'vision-callout-glyph', '▶'));
+  vcLead.appendChild(h('span', 'vision-callout-word', 'press'));
+  const vcKey = h('kbd', 'vision-key');
+  vcLead.appendChild(vcKey);
+  const vcSpeaker = h('span', 'vision-speaker hidden');
+  const vcText = h('span', 'vision-callout-text');
+  visionCallout.appendChild(vcLead);
+  visionCallout.appendChild(vcSpeaker);
+  visionCallout.appendChild(vcText);
   hero.appendChild(heroTop);
+  hero.appendChild(visionCallout);
   hero.appendChild(heroBody);
   hero.appendChild(heroActions);
   hero.appendChild(heroNext);
+
+  // "⚡ auto · why" strip under the hero, with a one-click undo
+  const reasonBar = h('div', 'auto-reason-bar hidden');
+  reasonBar.setAttribute('role', 'status');
+  reasonBar.setAttribute('aria-live', 'polite');
+  const reasonLead = h('span', 'auto-reason-lead');
+  reasonLead.appendChild(h('span', 'auto-reason-glyph', '⚡'));
+  reasonLead.appendChild(h('span', 'auto-reason-word', 'auto'));
+  const reasonText = h('span', 'auto-reason-text');
+  const reasonMeta = h('span', 'auto-reason-meta mono');
+  const reasonUndo = button('mini-btn auto-reason-undo', '', 'undo this automatic advance');
+  reasonUndo.appendChild(h('span', 'auto-reason-undo-glyph', '↶'));
+  reasonUndo.appendChild(h('span', 'auto-reason-undo-word', 'undo'));
+  reasonBar.appendChild(reasonLead);
+  reasonBar.appendChild(reasonText);
+  reasonBar.appendChild(reasonMeta);
+  reasonBar.appendChild(reasonUndo);
 
   const statusEl = h('div', 'guide-status hidden');
 
@@ -661,6 +765,47 @@ export function createGuideView(containerEl, handlers) {
   notes.appendChild(notesSummary);
   notes.appendChild(notesBody);
 
+  // auto-progress inspector: collapsed by default; says what each reader sees
+  // and why auto did (or did not) fire
+  const inspector = h('details', 'drawer bridge-inspector');
+  const inspSummary = h('summary', 'drawer-summary');
+  inspSummary.appendChild(h('span', 'drawer-title', 'auto-progress inspector'));
+  const inspState = h('span', 'bridge-summary-state');
+  inspSummary.appendChild(inspState);
+  const inspBody = h('div', 'drawer-body bridge-body');
+  const signalRow = h('div', 'bridge-signals');
+  function signalPill(label) {
+    const p = h('span', 'bridge-signal');
+    const g = h('span', 'bridge-signal-glyph', '○');
+    const w = h('span', 'bridge-signal-text', label);
+    p.appendChild(w);
+    p.appendChild(g);
+    return { el: p, glyph: g, word: w, label: label };
+  }
+  const sigDialog = signalPill('alt1 dialog');
+  const sigChat = signalPill('alt1 chat');
+  const sigVision = signalPill('vision bridge');
+  const checkNowBtn = button('btn btn-small bridge-check', '', 'run one vision bridge check on the current game frame now');
+  checkNowBtn.appendChild(h('span', 'bridge-check-glyph', '↻'));
+  checkNowBtn.appendChild(h('span', 'bridge-check-word', 'check now'));
+  signalRow.appendChild(sigDialog.el);
+  signalRow.appendChild(sigChat.el);
+  signalRow.appendChild(sigVision.el);
+  signalRow.appendChild(checkNowBtn);
+  const bridgeStats = h('div', 'bridge-stats mono hidden');
+  const bridgeLast = h('div', 'bridge-last hidden');
+  const logTitle = h('div', 'bridge-log-title', 'recent observations');
+  const bridgeLog = h('ol', 'bridge-log');
+  const logEmpty = h('div', 'bridge-log-empty', 'nothing yet — auto-advances and bridge reads show up here with their reason.');
+  inspBody.appendChild(signalRow);
+  inspBody.appendChild(bridgeStats);
+  inspBody.appendChild(bridgeLast);
+  inspBody.appendChild(logTitle);
+  inspBody.appendChild(bridgeLog);
+  inspBody.appendChild(logEmpty);
+  inspector.appendChild(inspSummary);
+  inspector.appendChild(inspBody);
+
   // jump / filter bar: sticks to the top of the list while it scrolls
   const jumpBar = h('div', 'jump-bar hidden');
   const secSelect = h('select', 'select jump-select');
@@ -695,6 +840,7 @@ export function createGuideView(containerEl, handlers) {
   const stepsEl = h('div', 'steps');
   scroll.appendChild(prep);
   scroll.appendChild(notes);
+  scroll.appendChild(inspector);
   scroll.appendChild(jumpBar);
   scroll.appendChild(compactNote);
   scroll.appendChild(stepsEl);
@@ -739,6 +885,8 @@ export function createGuideView(containerEl, handlers) {
   const overlayT = dockToggle('overlay', 'show the current step on top of the game screen (alt+up)');
   const assistT = dockToggle('assist', 'highlight matching dialogue options in game and watch the chatbox');
   const autoT = dockToggle('auto', 'tick dialogue steps automatically when the conversation ends (needs assist)');
+  const visionT = dockToggle('vision', '');
+  visionT.el.classList.add('dock-vision');
   const posCell = h('label', 'dock-btn dock-pos');
   posCell.title = 'where the overlay card appears on the game screen';
   const posSelect = h('select', 'dock-select');
@@ -756,11 +904,13 @@ export function createGuideView(containerEl, handlers) {
   dock.appendChild(overlayT.el);
   dock.appendChild(assistT.el);
   dock.appendChild(autoT.el);
+  dock.appendChild(visionT.el);
   dock.appendChild(posCell);
   dock.appendChild(moreBtn);
 
   containerEl.appendChild(head);
   containerEl.appendChild(hero);
+  containerEl.appendChild(reasonBar);
   containerEl.appendChild(statusEl);
   containerEl.appendChild(scroll);
   containerEl.appendChild(freePad);
@@ -1945,7 +2095,10 @@ export function createGuideView(containerEl, handlers) {
     setToggle(autoT, model.autoOn);
     assistT.el.classList.toggle('hidden', !!model.isTasks);
     autoT.el.classList.toggle('hidden', !!model.isTasks);
-    dock.setAttribute('data-cols', model.isTasks ? '3' : '5');
+    const vision = visionShown();
+    visionT.el.classList.toggle('hidden', !vision);
+    dock.setAttribute('data-cols', model.isTasks ? '3' : vision ? '6' : '5');
+    paintVisionDock();
     autoT.el.disabled = !model.assistOn && !model.autoOn;
     const pos = model.overlayPos || 'tc';
     if (posSelect.value !== pos) posSelect.value = pos;
@@ -1962,6 +2115,205 @@ export function createGuideView(containerEl, handlers) {
     compactPill.classList.toggle('hidden', !model.compactMode);
     compactNote.classList.toggle('hidden', !model.compactMode || !flat.length);
     compactNoteText.textContent = 'step list hidden — show all ' + flat.length + ' steps';
+  }
+
+  // ---- vision bridge / auto-progress ------------------------------------
+  // the dock toggle and inspector only exist where something can drive them
+  function visionWired() {
+    return typeof on.onToggleVision === 'function' || bridge.visionAvailable !== undefined || !!bridge.visionOn;
+  }
+  function visionShown() {
+    return !model.isTasks && visionWired();
+  }
+  function visionUsable() {
+    return bridge.visionAvailable !== false;
+  }
+
+  function paintVisionDock() {
+    const isOn = !!bridge.visionOn;
+    const bs = bridge.bridgeStatus || {};
+    setToggle(visionT, isOn);
+    const busy = isOn && !!bs.busy;
+    visionT.el.classList.toggle('busy', busy);
+    if (busy) visionT.word.textContent = 'read';
+    // with no api key it can still be switched off, never on
+    visionT.el.disabled = !visionUsable() && !isOn;
+    visionT.el.title = !visionUsable()
+      ? 'vision bridge unavailable — add a gemini api key to the companion server to read the screen with gemini flash'
+      : (isOn ? 'vision bridge on — ' + (busy ? 'reading the game screen now. ' : '') : 'vision bridge off — ')
+        + 'gemini flash reads scaled or transparent dialogue, non-dialogue steps and the activity tracker to drive auto';
+  }
+
+  function paintVisionCallout() {
+    const opt = bridge.visionOption;
+    const key = optionKey(opt);
+    const text = opt && opt.text ? String(opt.text) : '';
+    const show = !!curEntry && !model.isTasks && !!opt && !!(key || text);
+    visionCallout.classList.toggle('hidden', !show);
+    if (!show) return;
+    vcKey.textContent = key ? '[' + key + ']' : '[?]';
+    vcKey.classList.toggle('is-unknown', !key);
+    vcText.textContent = text ? '“' + text + '”' : 'option read by the vision bridge';
+    const speaker = opt.speaker ? String(opt.speaker) : '';
+    vcSpeaker.classList.toggle('hidden', !speaker);
+    vcSpeaker.textContent = speaker;
+    vcSpeaker.title = speaker ? 'speaking: ' + speaker : '';
+    visionCallout.title = 'vision bridge read this dialogue option off the screen — press ' + (key || 'it') + ' in game';
+  }
+
+  function decisionId(d) {
+    return d ? String(d.ts || '') + '|' + String(d.fromIdx) + '>' + String(d.toIdx) + '|' + String(d.reason || '') : '';
+  }
+
+  function decisionReason(d) {
+    let text = d.reason ? String(d.reason) : (typeof d.toIdx === 'number' ? 'moved on to step ' + (d.toIdx + 1) : 'step ticked');
+    const skipped = num(d.skippedCount);
+    if (skipped > 0 && !/skip/i.test(text)) text += ' (skipped ' + skipped + ' step' + (skipped === 1 ? '' : 's') + ')';
+    return text;
+  }
+
+  function decisionFresh(d) {
+    if (!d || model.isTasks) return false;
+    if (decisionId(d) === reasonGone) return false;
+    const ts = Number(d.ts);
+    if (isFinite(ts) && ts > 0 && Date.now() - ts > AUTO_REASON_MS) return false;
+    // the undo only makes sense while the step auto moved to is still current
+    if (typeof d.toIdx === 'number') {
+      if (curEntry) return curEntry.index === d.toIdx;
+      return flat.length > 0 && (d.toIdx >= flat.length || d.toIdx < 0);
+    }
+    return true;
+  }
+
+  function paintReasonBar() {
+    if (reasonTimer) { clearTimeout(reasonTimer); reasonTimer = null; }
+    const d = bridge.lastAutoDecision;
+    const show = decisionFresh(d);
+    reasonBar.classList.toggle('hidden', !show);
+    if (!show) return;
+    const text = decisionReason(d);
+    reasonText.textContent = text;
+    const pct = confPct(d.confidence);
+    const meta = sourceWord(d.source) + (pct !== null ? ' · ' + pct + '%' : '');
+    reasonMeta.textContent = meta;
+    reasonBar.setAttribute('data-source', sourceWord(d.source));
+    reasonBar.title = 'auto-advanced: ' + text + ' — ' + meta + (d.ts ? ' at ' + clockTime(d.ts) : '');
+    const ts = Number(d.ts);
+    if (isFinite(ts) && ts > 0) {
+      reasonTimer = setTimeout(function () {
+        reasonTimer = null;
+        if (!destroyed) paintReasonBar();
+      }, Math.max(50, AUTO_REASON_MS - (Date.now() - ts) + 30));
+    }
+  }
+
+  function setSignal(sig, isOn, onText, offText) {
+    sig.el.setAttribute('data-on', isOn ? 'true' : 'false');
+    sig.glyph.textContent = isOn ? onText : offText;
+  }
+
+  function logEntries() {
+    const bs = bridge.bridgeStatus || {};
+    const out = [];
+    const seen = {};
+    function add(e, fromAuto) {
+      if (!e || typeof e !== 'object') return;
+      const reason = e.reason || e.text || e.message || '';
+      const ts = Number(e.ts || e.time || e.at) || 0;
+      const id = ts + '|' + reason;
+      if (seen[id]) return;
+      seen[id] = true;
+      out.push({
+        ts: ts,
+        source: sourceWord(e.source || e.kind || (fromAuto ? 'auto' : '')),
+        confidence: confPct(e.confidence !== undefined ? e.confidence : e.conf),
+        reason: fromAuto ? decisionReason(e) : String(reason || e.screenType || '—'),
+        advanced: fromAuto || !!e.advanced,
+      });
+    }
+    autoLog.forEach(function (d) { add(d, true); });
+    (Array.isArray(bs.recentLog) ? bs.recentLog : []).forEach(function (e) { add(e, false); });
+    out.sort(function (a, b) { return b.ts - a.ts; });
+    return out.slice(0, BRIDGE_LOG_ROWS);
+  }
+
+  function paintInspector() {
+    const show = !model.isTasks;
+    inspector.classList.toggle('hidden', !show);
+    if (!show) return;
+    const bs = bridge.bridgeStatus || {};
+    const tel = lastTel || {};
+    const telState = lower(tel.state);
+    const assistLive = !!model.assistOn && tel.running !== false && telState !== 'off' && telState !== 'error' && telState !== 'blocked';
+    const a1 = bs.alt1 || bs.signals || {};
+    const dialogOn = a1.dialog !== undefined ? !!a1.dialog : assistLive;
+    const chatOn = a1.chat !== undefined ? !!a1.chat : assistLive;
+    const visionLive = !!bridge.visionOn && bs.running !== false;
+    setSignal(sigDialog, dialogOn, '✓', '○');
+    setSignal(sigChat, chatOn, '✓', '○');
+    setSignal(sigVision, visionLive, '● live', visionUsable() ? '○ off' : '○ no key');
+    sigDialog.el.title = dialogOn ? 'alt1 is reading the dialogue box' : 'alt1 dialogue reader is idle (turn on assist)';
+    sigChat.el.title = chatOn ? 'alt1 is watching the chatbox' : 'alt1 chatbox watcher is idle (turn on assist)';
+    sigVision.el.title = visionLive ? 'the gemini flash vision bridge is reading the screen'
+      : visionUsable() ? 'vision bridge is off' : 'vision bridge needs a gemini api key on the companion server';
+
+    const canCheck = typeof on.onScanVisionNow === 'function' && visionUsable();
+    checkNowBtn.classList.toggle('hidden', typeof on.onScanVisionNow !== 'function');
+    checkNowBtn.disabled = !canCheck || scanPending || !!bs.busy;
+    checkNowBtn.lastChild.textContent = scanPending || bs.busy ? 'checking…' : 'check now';
+
+    inspState.textContent = visionLive ? (bs.busy ? '● reading' : '● vision live') : (dialogOn ? '✓ alt1 only' : '○ idle');
+    inspState.setAttribute('data-state', visionLive ? 'live' : dialogOn ? 'alt1' : 'off');
+
+    const stats = [];
+    if (typeof bs.calls === 'number') stats.push(bs.calls + ' call' + (bs.calls === 1 ? '' : 's'));
+    if (typeof bs.advances === 'number') stats.push(bs.advances + ' advance' + (bs.advances === 1 ? '' : 's'));
+    if (typeof bs.avgLatencyMs === 'number' && bs.avgLatencyMs > 0) stats.push(Math.round(bs.avgLatencyMs) + ' ms avg');
+    bridgeStats.classList.toggle('hidden', !stats.length);
+    bridgeStats.textContent = stats.join(' · ');
+
+    clear(bridgeLast);
+    const lastBits = bs.lastScreenType || bs.lastReason;
+    bridgeLast.classList.toggle('hidden', !lastBits);
+    if (lastBits) {
+      bridgeLast.appendChild(h('span', 'bridge-last-label', 'last look'));
+      if (bs.lastScreenType) bridgeLast.appendChild(h('span', 'bridge-screen mono', String(bs.lastScreenType)));
+      if (bs.lastReason) bridgeLast.appendChild(h('span', 'bridge-last-reason', String(bs.lastReason)));
+    }
+
+    clear(bridgeLog);
+    const rows = logEntries();
+    rows.forEach(function (e) {
+      const li = h('li', 'bridge-log-row' + (e.advanced ? ' is-advance' : ''));
+      li.setAttribute('data-source', e.source);
+      if (e.ts) li.appendChild(h('span', 'bridge-log-time mono', clockTime(e.ts)));
+      const src = h('span', 'bridge-src', (e.advanced ? '⚡ ' : '') + e.source);
+      src.setAttribute('data-source', e.source);
+      li.appendChild(src);
+      if (e.confidence !== null) {
+        const c = h('span', 'bridge-conf mono' + (e.confidence < 60 ? ' is-low' : ''), e.confidence + '%');
+        c.title = 'confidence';
+        li.appendChild(c);
+      }
+      li.appendChild(h('span', 'bridge-log-reason', e.reason));
+      bridgeLog.appendChild(li);
+    });
+    logEmpty.classList.toggle('hidden', rows.length > 0);
+    bridgeLog.classList.toggle('hidden', !rows.length);
+  }
+
+  function noteDecision(d) {
+    if (!d || typeof d !== 'object') return;
+    const id = decisionId(d);
+    if (autoLog.length && decisionId(autoLog[0]) === id) return;
+    autoLog = [d].concat(autoLog.filter(function (x) { return decisionId(x) !== id; })).slice(0, 20);
+  }
+
+  function paintBridge() {
+    paintVisionCallout();
+    paintReasonBar();
+    paintInspector();
+    paintVisionDock();
   }
 
   function setMenu(open) {
@@ -2052,7 +2404,16 @@ export function createGuideView(containerEl, handlers) {
       filterText = '';
       filterInput.value = '';
       secSignature = '';
+      // what the bridge read and decided belongs to the quest it happened on
+      bridge.visionOption = null;
+      bridge.lastAutoDecision = null;
+      reasonGone = '';
+      scanPending = false;
     }
+    BRIDGE_KEYS.forEach(function (k) {
+      if (model[k] !== undefined) bridge[k] = model[k];
+    });
+    if (model.lastAutoDecision) noteDecision(model.lastAutoDecision);
 
     sections = Array.isArray(model.sections) ? model.sections
       : Array.isArray(model.steps) ? [{ title: '', steps: model.steps }] : [];
@@ -2113,6 +2474,7 @@ export function createGuideView(containerEl, handlers) {
 
     renderDock();
     renderHero();
+    paintBridge();
     if (newQuest) {
       prep.open = model.prepOpen !== undefined ? !!model.prepOpen : doneCount === 0;
       notes.open = false;
@@ -2224,6 +2586,22 @@ export function createGuideView(containerEl, handlers) {
   overlayT.el.addEventListener('click', function () { call('onToggleOverlay'); });
   assistT.el.addEventListener('click', function () { call('onToggleAssist'); });
   autoT.el.addEventListener('click', function () { call('onToggleAuto'); });
+  visionT.el.addEventListener('click', function () { call('onToggleVision'); });
+  inspector.addEventListener('toggle', function () { if (inspector.open && !destroyed) paintInspector(); });
+  checkNowBtn.addEventListener('click', function (e) {
+    e.preventDefault();
+    if (checkNowBtn.disabled) return;
+    scanPending = true;
+    paintInspector();
+    call('onScanVisionNow');
+  });
+  reasonUndo.addEventListener('click', function () {
+    const d = bridge.lastAutoDecision;
+    reasonGone = decisionId(d);
+    paintReasonBar();
+    if (typeof on.onUndoAutoAdvance === 'function') call('onUndoAutoAdvance', d);
+    else call('onUndo');
+  });
   posSelect.addEventListener('change', function () {
     freePad.classList.toggle('hidden', posSelect.value !== 'free');
     call('onOverlayPosChange', posSelect.value);
@@ -2265,6 +2643,22 @@ export function createGuideView(containerEl, handlers) {
     telChain = !off && typeof tel.chainIndex === 'number' && tel.chainIndex >= 0 ? tel.chainIndex : null;
     applyChain();
     if (curEntry) renderTelemetry();
+    // the inspector's alt1 reader pills follow assist when the bridge does not say
+    if (!destroyed && inspector.open) paintInspector();
+  }
+
+  // streams live bridge state without re-rendering the step list; only the
+  // keys present in `state` change
+  function updateBridgeState(state) {
+    if (destroyed || !state || typeof state !== 'object') return;
+    const wasShown = visionShown();
+    BRIDGE_KEYS.forEach(function (k) {
+      if (state[k] !== undefined) bridge[k] = state[k];
+    });
+    if (state.lastAutoDecision) noteDecision(state.lastAutoDecision);
+    if (state.bridgeStatus !== undefined) scanPending = false;
+    if (visionShown() !== wasShown) renderDock();
+    paintBridge();
   }
 
   function updateScanResults(results, statusText) {
@@ -2367,6 +2761,7 @@ export function createGuideView(containerEl, handlers) {
     if (noteTimer) { clearTimeout(noteTimer); noteTimer = null; }
     if (tickTimer) { clearTimeout(tickTimer); tickTimer = null; }
     if (upToTimer) { clearTimeout(upToTimer); upToTimer = null; }
+    if (reasonTimer) { clearTimeout(reasonTimer); reasonTimer = null; }
     upToArmedKey = null;
     completeArm.disarm();
     resetArm.disarm();
@@ -2381,6 +2776,7 @@ export function createGuideView(containerEl, handlers) {
   }
 
   renderDock();
+  paintInspector();
 
   return {
     render: render,
@@ -2388,6 +2784,7 @@ export function createGuideView(containerEl, handlers) {
     destroy: destroy,
     updateAssistTelemetry: updateAssistTelemetry,
     updateScanResults: updateScanResults,
+    updateBridgeState: updateBridgeState,
     showItemPopup: showItemPopup,
     hideItemPopup: hideItemPopup,
     scrollToCurrent: function () { scrollToCurrent(true); },

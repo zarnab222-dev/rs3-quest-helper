@@ -75,24 +75,41 @@ $menu = New-Object Windows.Forms.ContextMenuStrip
 function Read-Health {
     try { Invoke-RestMethod "$url/api/health" -TimeoutSec 1 } catch { $null }
 }
+function Test-FreshCompanion($health) {
+    return ($health.companion -eq $true -and $health.bridgeProtocol -ge 1)
+}
+# An older companion without the vision bridge protocol would silently keep serving stale routes.
+function Stop-StaleCompanion($health) {
+    $stalePid = 0
+    if ($health.companion -ne $true -or ![int]::TryParse([string]$health.pid, [ref]$stalePid) -or $stalePid -le 0) { return $false }
+    $proc = Get-Process -Id $stalePid -ErrorAction SilentlyContinue
+    if (!$proc -or $proc.ProcessName -notmatch '^node') { return $false }
+    Stop-Process -Id $stalePid -Force -ErrorAction SilentlyContinue
+    [void]$proc.WaitForExit(5000)
+    for ($i = 0; $i -lt 25 -and $null -ne (Read-Health); $i++) { Start-Sleep -Milliseconds 200 }
+    return $true
+}
 function Start-Companion {
     # A pre-existing companion can answer health checks before our child exits.
+    $portError = $null
     $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)
     $probe.ExclusiveAddressUse = $true
-    try { $probe.Start() } catch {
-        if ((Read-Health).companion -eq $true) { return $null }
-        throw "cannot start companion on port $Port. $($_.Exception.Message)"
-    }
+    try { $probe.Start() } catch { $portError = $_.Exception.Message }
     finally { $probe.Stop() }
+    if ($portError) {
+        $health = Read-Health
+        if (Test-FreshCompanion $health) { return $null }
+        if (!(Stop-StaleCompanion $health)) { throw "cannot start companion on port $Port. $portError" }
+    }
     $child = [QuestTrayChild]::new('node.exe', 'server/index.mjs', $root, 'server.log', $Port)
     try {
         for ($attempt = 0; $attempt -lt 40; $attempt++) {
             $health = Read-Health
             if ($child.HasExited) {
-                if ($health.companion -eq $true) { $child.Dispose(); return $null }
+                if (Test-FreshCompanion $health) { $child.Dispose(); return $null }
                 throw 'companion exited during startup. see data/server.log'
             }
-            if ($health.companion -and !$child.HasExited) { return $child }
+            if ((Test-FreshCompanion $health) -and !$child.HasExited) { return $child }
             Start-Sleep -Milliseconds 150
         }
         throw 'companion health check timed out. see data/server.log'

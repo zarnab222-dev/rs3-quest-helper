@@ -2024,6 +2024,239 @@ button.route-pill:hover { border-color: var(--cur); box-shadow: 0 0 0 1px var(--
 .set-status[data-kind="ok"] { border-top-color: var(--done); color: var(--done-text); }
 .set-status[data-kind="error"] { border-top: 1px dashed var(--bad); color: var(--bad-text); }
 
+/* ---------- vision bridge & auto-progress ---------- */
+
+/* the vision-read dialogue option: a 2px cyan frame, a gold keycap and the
+   option in quotes, so the key reads in a glance even when the game's ui
+   scaling hides alt1's own pixel box. cyan frame + amber keycap is the
+   blue–yellow pair deutan vision keeps; the "▶ press [n]" words carry it alone */
+.vision-callout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 7px;
+  min-width: 0;
+  padding: 5px 8px;
+  background: var(--done-soft);
+  border: 2px solid var(--done);
+  border-radius: 5px;
+  color: var(--text);
+}
+.vision-callout-lead { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
+.vision-callout-glyph { font-family: var(--symbols); color: var(--done-text); font-size: 0.85rem; }
+.vision-callout-word {
+  font-size: 11px; font-size: max(11px, 0.8rem);
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: var(--badge-case);
+  color: var(--done-text);
+}
+.vision-key {
+  display: inline-block;
+  min-width: 2.1em;
+  padding: 0 0.4em;
+  background: var(--cur);
+  color: var(--cur-ink);
+  border: 1px solid var(--cur);
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 1.05rem;
+  font-weight: 700;
+  line-height: 1.35;
+  text-align: center;
+  white-space: nowrap;
+}
+/* no number read: an outlined, dotted cap instead of the solid gold one */
+.vision-key.is-unknown { background: transparent; color: var(--cur-text); border-style: dotted; }
+.vision-speaker {
+  display: inline-block;
+  max-width: 100%;
+  padding: 0 0.5em;
+  background: var(--elev);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  font-size: 11px; font-size: max(11px, 0.77rem);
+  font-weight: 600;
+  line-height: 1.55;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
+  min-width: 0;
+}
+.vision-callout-text {
+  flex: 1 1 10rem;
+  min-width: 0;
+  font-weight: 700;
+  line-height: 1.35;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+/* "⚡ auto · why" strip under the hero: solid cyan bar = something was done */
+.auto-reason-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 7px;
+  min-width: 0;
+  margin: 5px 8px 0;
+  padding: 4px 5px 4px 8px;
+  background: var(--card);
+  border: 1px solid var(--done);
+  border-left: 3px solid var(--done);
+  border-radius: 5px;
+  font-size: 0.88rem;
+  color: var(--text);
+  flex-shrink: 0;
+  animation: toast-in 0.18s ease-out;
+}
+.auto-reason-lead { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.auto-reason-glyph { font-family: "Segoe UI Emoji", var(--symbols); font-size: 0.85rem; line-height: 1; }
+.auto-reason-word {
+  font-size: 11px; font-size: max(11px, 0.77rem);
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: var(--badge-case);
+  color: var(--done-text);
+}
+.auto-reason-word::after { content: " ·"; color: var(--muted); }
+.auto-reason-text {
+  flex: 1 1 8rem;
+  min-width: 0;
+  line-height: 1.35;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.auto-reason-meta {
+  font-size: 11px; font-size: max(11px, 0.74rem);
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.auto-reason-undo {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--text);
+  border-color: var(--done);
+  font-weight: 700;
+}
+.auto-reason-undo-glyph { font-family: var(--symbols); }
+.auto-reason-undo:hover { background: var(--done-soft); border-color: var(--done); }
+
+/* dock: a sixth cell for the vision toggle */
+.dock[data-cols="6"] { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 3px; padding-left: 5px; padding-right: 5px; }
+.dock[data-cols="6"] .dock-btn { overflow: hidden; padding-left: 1px; padding-right: 1px; }
+.dock[data-cols="6"] .dock-label,
+.dock[data-cols="6"] .dock-select { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dock-vision.busy .dock-glyph { animation: pulse 1.1s ease-in-out infinite; }
+.dock-vision.busy { border-style: dashed; }
+.dock-vision.active.busy { border-style: dashed; border-color: var(--done); }
+
+/* auto-progress inspector */
+.bridge-summary-state {
+  margin-left: auto;
+  min-width: 0;
+  font-size: 11px; font-size: max(11px, 0.77rem);
+  font-weight: 700;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bridge-summary-state[data-state="live"] { color: var(--done-text); }
+.bridge-body { display: flex; flex-direction: column; gap: 6px; padding-top: 7px; }
+.bridge-signals { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
+.bridge-signal {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 0.55em;
+  border: 1px dashed var(--border-strong);
+  border-radius: 999px;
+  font-size: 11px; font-size: max(11px, 0.77rem);
+  font-weight: 600;
+  line-height: 1.7;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.bridge-signal-text::after { content: ":"; }
+.bridge-signal-glyph { font-family: var(--symbols); font-weight: 700; }
+.bridge-signal[data-on="true"] { border-style: solid; border-color: var(--done); color: var(--text); }
+.bridge-signal[data-on="true"] .bridge-signal-glyph { color: var(--done-text); }
+.bridge-check { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; }
+.bridge-check-glyph { font-family: var(--symbols); }
+.bridge-stats { font-size: 11px; font-size: max(11px, 0.77rem); color: var(--muted); }
+.bridge-last { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; min-width: 0; font-size: 0.85rem; }
+.bridge-last-label {
+  font-size: 11px; font-size: max(11px, 0.74rem);
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: var(--badge-case);
+  color: var(--faint);
+}
+.bridge-screen {
+  padding: 0 0.4em;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  font-size: 11px; font-size: max(11px, 0.77rem);
+  color: var(--text);
+}
+.bridge-last-reason { flex: 1 1 8rem; min-width: 0; color: var(--text); overflow-wrap: anywhere; }
+.bridge-log-title {
+  font-size: 11px; font-size: max(11px, 0.74rem);
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: var(--badge-case);
+  color: var(--faint);
+}
+.bridge-log { list-style: none; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.bridge-log-empty { font-size: 0.85rem; color: var(--muted); }
+.bridge-log-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  min-width: 0;
+  padding: 3px 6px;
+  background: var(--elev);
+  border-left: 2px solid var(--border-strong);
+  border-radius: 3px;
+  font-size: 0.85rem;
+}
+.bridge-log-row.is-advance { border-left: 2px solid var(--done); }
+.bridge-log-time { font-size: 11px; font-size: max(11px, 0.74rem); color: var(--muted); flex-shrink: 0; }
+/* source badges: the word is the signal; fill vs outline vs dash reinforces it */
+.bridge-src {
+  padding: 0 0.42em;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  font-size: 11px; font-size: max(11px, 0.72rem);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.5;
+  text-transform: var(--badge-case);
+  color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.bridge-src[data-source="vision"] { background: var(--done); border-color: var(--done); color: var(--done-ink); }
+.bridge-src[data-source="dialog"],
+.bridge-src[data-source="chat"] { border-color: var(--done); color: var(--done-text); }
+.bridge-src[data-source="skip"] { border-color: var(--cur); color: var(--cur-text); }
+.bridge-src[data-source="error"] { border: 1px dashed var(--bad); color: var(--bad-text); }
+.bridge-conf { font-size: 11px; font-size: max(11px, 0.74rem); color: var(--muted); flex-shrink: 0; }
+.bridge-conf.is-low { color: var(--cur-text); text-decoration: underline dotted; }
+.bridge-log-reason { flex: 1 1 100%; min-width: 0; color: var(--text); line-height: 1.35; overflow-wrap: anywhere; word-break: break-word; }
+
+/* settings: vision badge stats */
+.bridge-set-stats { margin: -3px 0 8px; }
+.vision-note { padding: 2px 0 4px; color: var(--cur-text); }
+
 /* ---------- narrow pane (alt1 default widths) ---------- */
 
 /* below this the side buttons are glyph + keycap; "done" keeps its word */
@@ -2057,6 +2290,7 @@ button.route-pill:hover { border-color: var(--cur); box-shadow: 0 0 0 1px var(--
   .hero { margin-left: 6px; margin-right: 6px; }
   .resume-btn { padding: 0 0.75rem; }
   .quest-toast { left: 6px; right: 6px; gap: 6px; padding-left: 8px; }
+  .auto-reason-bar { margin-left: 6px; margin-right: 6px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

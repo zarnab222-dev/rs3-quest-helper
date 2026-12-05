@@ -85,6 +85,8 @@ import { createBackpackScanner, currentItemNames } from './alt1/backpack.js';
 import { runDiagnostics, saveCapture } from './alt1/diagnostics.js';
 import { computeStepNavigation } from './alt1/directionHelper.js';
 import { createQuestEventWatcher, detectQuestEventFromLine } from './alt1/autoQuestDetect.js';
+import { matchJournalObjective } from './alt1/progressEngine.js';
+import { createVisionBridge } from './bridge/visionBridge.js';
 import { createHomeView } from './ui/homeView.js';
 import { createGuideView } from './ui/guideView.js';
 import { createMapPanel } from './ui/mapPanel.js';
@@ -147,6 +149,9 @@ export async function bootApp(options = {}) {
   let scanning = false;
   let lastScanResults = null;
   let lastTelemetry = null;
+  let lastAutoDecision = null;
+  let visionOption = null;
+  let bridgeStatus = null;
   let lastSpokenKey = null;
   let openQuestToken = 0;
   let scanGen = 0;
@@ -181,6 +186,7 @@ export async function bootApp(options = {}) {
       if (companionLabelEl) companionLabelEl.textContent = 'companion · live';
       if (companionDetailEl) {
         const bits = [];
+        if (companionHealth.visionAvailable) bits.push('vision');
         if (companionHealth.hotkeysConnected) bits.push('hotkeys');
         if (companionHealth.ttsAvailable) bits.push('gemini tts');
         else bits.push('speech');
@@ -476,6 +482,11 @@ export async function bootApp(options = {}) {
       overlayOn: overlay.isRunning(),
       assistOn: assist.isRunning(),
       autoOn: assist.isRunning() && !!prefs.autoOn,
+      visionOn: visionBridge.isRunning(),
+      visionAvailable: Boolean(companionHealth && companionHealth.visionAvailable),
+      visionOption,
+      lastAutoDecision,
+      bridgeStatus: mergedBridgeStatus(),
       overlayPos: prefs.overlayPos || 'tc',
       overlayFree: {
         fx: prefs.overlayFreeX !== undefined ? prefs.overlayFreeX : 0.5,
@@ -575,11 +586,48 @@ export async function bootApp(options = {}) {
       guideView.hideItemPopup();
       overlay.stop();
       assist.stop();
+      visionBridge.stop();
+      visionOption = null;
+      lastAutoDecision = null;
     }
     renderActiveView();
   }
 
-  // --- Alt1 engines ---
+  // --- Alt1 engines & Vision Bridge ---
+
+  function mergedBridgeStatus() {
+    const st = visionBridge ? visionBridge.getState() : null;
+    const sig = assist && typeof assist.getSignals === 'function' ? assist.getSignals() : null;
+    const dlog = assist && typeof assist.getDecisionLog === 'function' ? assist.getDecisionLog() : [];
+    const base = st || bridgeStatus || { running: false, busy: false, calls: 0, advances: 0, avgLatencyMs: 0, lastReason: '', lastScreenType: '', recentLog: [] };
+    const mergedLog = [
+      ...(Array.isArray(base.recentLog) ? base.recentLog : []),
+      ...dlog.map((d) => ({
+        ts: d.ts,
+        source: d.source,
+        confidence: d.confidence,
+        reason: d.reason,
+        skippedCount: d.skippedCount || 0,
+      })),
+    ].sort((a, b) => (b.ts || 0) - (a.ts || 0)).slice(0, 12);
+    return {
+      ...base,
+      alt1: sig ? { dialog: !!sig.dialogFound, chat: !!sig.chatFound } : undefined,
+      recentLog: mergedLog,
+    };
+  }
+
+  function pushBridgeUiUpdate() {
+    if (activeView === 'guide' && typeof guideView.updateBridgeState === 'function') {
+      guideView.updateBridgeState({
+        visionOn: visionBridge.isRunning(),
+        visionAvailable: Boolean(companionHealth && companionHealth.visionAvailable),
+        visionOption,
+        lastAutoDecision,
+        bridgeStatus: mergedBridgeStatus(),
+      });
+    }
+  }
 
   const backpack = createBackpackScanner({
     itemIconUrl: (name) => api.itemIconUrl(name),
@@ -594,7 +642,14 @@ export async function bootApp(options = {}) {
     isDone: isStepDone,
     isSubDone,
     getPrefs: () => store.getPrefs(),
-    getTelemetry: () => lastTelemetry,
+    getTelemetry: () => {
+      const vState = visionBridge ? visionBridge.getState() : null;
+      return {
+        ...(lastTelemetry || { running: false, auto: false, state: 'paused' }),
+        visionActive: !!(vState && vState.active),
+        visionOption,
+      };
+    },
   });
 
   function setStepDoneInternal(step, done, fromAuto = false) {
@@ -674,10 +729,14 @@ export async function bootApp(options = {}) {
   const assist = createAssistEngine({
     getGuide: () => guide,
     getQuestIndex: () => questIndex,
+    getFlatSteps: () => flatSteps,
+    isDone: isStepDone,
     currentStep,
     isSubDone,
     getAuto: () => !!store.getPrefs().autoOn,
     getGatherWatch: () => !!store.getPrefs().gatherWatch,
+    getLookaheadAutoSkip: () => store.getPrefs().lookaheadAutoSkip !== false,
+    getVisionHint: () => visionOption,
     getPrefs: () => store.getPrefs(),
     itemPresence: (name) => backpack.itemPresence(name),
     setItemChecked: (name, checked) => {
@@ -688,6 +747,35 @@ export async function bootApp(options = {}) {
     },
     setDone: (step, done) => setStepDoneInternal(step, done, true),
     setSubDone: (step, k, done) => setSubDoneInternal(step, k, done),
+    onAutoAdvance: (decision) => {
+      if (!guide || !decision) return;
+      const skipped = Array.isArray(decision.skippedSteps) ? decision.skippedSteps : [];
+      const touched = skipped.slice();
+      if (decision.ticked && decision.step) touched.push(decision.step);
+      const changedKeys = [];
+      touched.forEach((s) => {
+        changedKeys.push(stepKey(s));
+        (s.subs || []).forEach((_, k) => changedKeys.push(subKey(s, k)));
+      });
+      const firstTouched = touched.length ? touched[0] : decision.step;
+      const fromIdx = firstTouched ? flatSteps.indexOf(firstTouched) : Math.max(0, currentStepIndex() - 1);
+      const rawCur = currentStepIndex();
+      const toIdx = rawCur >= 0 ? rawCur : flatSteps.length;
+      lastAutoDecision = {
+        questTitle: guide.title,
+        changedKeys,
+        fromIdx: fromIdx >= 0 ? fromIdx : 0,
+        toIdx,
+        source: decision.source || 'alt1-auto',
+        confidence: typeof decision.confidence === 'number' ? decision.confidence : 0.95,
+        reason: decision.reason || 'auto-progressed',
+        skippedCount: skipped.length,
+        ts: Date.now(),
+      };
+      if (visionBridge) visionBridge.reset(guide.name || guide.title);
+      overlay.flash('⚡ ' + String(lastAutoDecision.reason).slice(0, 48), 'ok');
+      pushBridgeUiUpdate();
+    },
     markQuestComplete: (line) => {
       if (typeof line === 'string' && line.trim()) handleCompletionChatLine(line);
       else markQuestComplete();
@@ -722,6 +810,152 @@ export async function bootApp(options = {}) {
       }
     },
   });
+
+  const visionBridge = createVisionBridge({
+    api,
+    getGuide: () => (guide && !guide.tasks ? guide : null),
+    getFlatSteps: () => flatSteps,
+    getCurrentIndex: currentStepIndex,
+    isDone: isStepDone,
+    getPrefs: () => store.getPrefs(),
+    getAlt1Signals: () => (assist && typeof assist.getSignals === 'function' ? assist.getSignals() : {}),
+    captureFrame: () => (assist && typeof assist.captureLastFrame === 'function' ? assist.captureLastFrame() : null),
+    onAdvance(decision) {
+      if (activeView !== 'guide' || !guide || guide.tasks || !decision) return;
+      const curIdx = currentStepIndex();
+      if (curIdx < 0) return;
+      let targetIdx = Number(decision.targetIndex);
+      if (!Number.isInteger(targetIdx)) return;
+      // Validate large jumps against actual guide steps when journalObjective is provided
+      if (targetIdx > curIdx + 5) {
+        if (decision.journalObjective) {
+          const jMatch = matchJournalObjective(flatSteps, curIdx, decision.journalObjective);
+          if (jMatch && Number.isInteger(jMatch.stepIndex) && jMatch.stepIndex > curIdx) {
+            targetIdx = jMatch.stepIndex;
+          } else if (targetIdx >= flatSteps.length) {
+            return; // refuse unverified out-of-range jump
+          }
+        } else {
+          return;
+        }
+      }
+      if (targetIdx <= curIdx || targetIdx > flatSteps.length) return;
+      const toTick = flatSteps.slice(curIdx, targetIdx).filter((s) => !isStepDone(s));
+      if (!toTick.length) return;
+      const progDone = store.getProgress(guide.title).done || {};
+      const changedKeys = [];
+      toTick.forEach((s) => {
+        const sk = stepKey(s);
+        if (!progDone[sk]) changedKeys.push(sk);
+        (s.subs || []).forEach((_, k) => {
+          const subk = subKey(s, k);
+          if (!progDone[subk]) changedKeys.push(subk);
+        });
+      });
+      if (!changedKeys.length) return;
+      store.setStepsDoneBulk(guide.title, changedKeys, true);
+      const rawAfter = currentStepIndex();
+      lastAutoDecision = {
+        questTitle: guide.title,
+        changedKeys,
+        fromIdx: curIdx,
+        toIdx: rawAfter >= 0 ? rawAfter : flatSteps.length,
+        source: decision.source || 'vision-bridge',
+        confidence: typeof decision.confidence === 'number' ? decision.confidence : 0.85,
+        reason: decision.reason || 'screen state advanced',
+        skippedCount: Math.max(0, toTick.length - 1),
+        ts: Date.now(),
+      };
+      visionOption = null;
+      renderActiveView();
+      if (overlay.isRunning()) overlay.paint();
+      overlay.flash('⚡ Vision: ' + String(lastAutoDecision.reason).slice(0, 44), 'ok');
+      if (allStepsDone()) onQuestFinished();
+      else speakCurrentStep(false);
+    },
+    onQuestComplete(reason) {
+      if (activeView !== 'guide' || !guide || guide.tasks) return;
+      lastAutoDecision = {
+        fromIdx: Math.max(0, currentStepIndex()),
+        toIdx: flatSteps.length,
+        source: 'vision-bridge',
+        confidence: 0.95,
+        reason: reason || 'quest completion banner detected',
+        skippedCount: 0,
+        ts: Date.now(),
+      };
+      markQuestComplete();
+    },
+    onVisionOption(opt) {
+      const prevKey = visionOption ? `${visionOption.index}|${visionOption.text}` : '';
+      const nextKey = opt ? `${opt.index}|${opt.text}` : '';
+      visionOption = opt || null;
+      if (prevKey !== nextKey) {
+        pushBridgeUiUpdate();
+        if (overlay.isRunning()) overlay.paint();
+      }
+    },
+    onStatusChange(st) {
+      const prevActive = bridgeStatus ? !!bridgeStatus.active : false;
+      bridgeStatus = st;
+      pushBridgeUiUpdate();
+      if (overlay.isRunning() && prevActive !== !!(st && st.active)) {
+        overlay.paint();
+      }
+    },
+  });
+
+  function toggleVision(explicit) {
+    if (activeView !== 'guide' || !guide || guide.tasks) return false;
+    const next = typeof explicit === 'boolean' ? explicit : !visionBridge.isRunning();
+    if (next) {
+      if (!companionHealth || !companionHealth.visionAvailable) {
+        guideStatus = 'vision bridge needs localhost companion with GEMINI_API_KEY.';
+        renderActiveView();
+        return false;
+      }
+      store.updatePrefs({ visionBridge: true });
+      visionBridge.start();
+    } else {
+      visionBridge.stop();
+      visionOption = null;
+      store.updatePrefs({ visionBridge: false });
+    }
+    renderActiveView();
+    if (overlay.isRunning()) overlay.paint();
+    return visionBridge.isRunning();
+  }
+
+  function undoAutoAdvance(decision) {
+    if (activeView !== 'guide' || !guide) return false;
+    const d = decision || lastAutoDecision;
+    if (!d) return undoStep(false);
+    if (d.questTitle && d.questTitle !== guide.title) return false;
+    if (Array.isArray(d.changedKeys) && d.changedKeys.length) {
+      store.setStepsDoneBulk(guide.title, d.changedKeys, false);
+    } else if (typeof d.fromIdx === 'number' && d.fromIdx >= 0 && d.fromIdx < flatSteps.length) {
+      const endIdx = typeof d.toIdx === 'number' && d.toIdx > d.fromIdx
+        ? Math.min(flatSteps.length, d.toIdx)
+        : d.fromIdx + 1;
+      const keys = [];
+      for (let i = d.fromIdx; i < endIdx; i++) {
+        const s = flatSteps[i];
+        if (!s) continue;
+        keys.push(stepKey(s));
+        (s.subs || []).forEach((_, k) => keys.push(subKey(s, k)));
+      }
+      store.setStepsDoneBulk(guide.title, keys, false);
+    } else {
+      return undoStep(false);
+    }
+    lastAutoDecision = null;
+    visionOption = null;
+    visionBridge.reset(guide.name || guide.title);
+    renderActiveView();
+    if (overlay.isRunning()) overlay.paint();
+    overlay.flash('◀ Auto-advance undone', 'warn');
+    return true;
+  }
 
   // --- Step & hotkey actions ---
 
@@ -1065,7 +1299,11 @@ export async function bootApp(options = {}) {
     guideStatus = 'loading guide…';
     scanStatus = '';
     lastScanResults = null;
+    lastAutoDecision = null;
+    visionOption = null;
     lastSpokenKey = null;
+    visionBridge.stop();
+    visionBridge.reset(guideDisplayName(title));
     mapPanel.close();
     guideView.hideItemPopup();
 
@@ -1073,6 +1311,7 @@ export async function bootApp(options = {}) {
     const tt = parseTaskTitle(title);
     if (tt) {
       assist.stop();
+      visionBridge.stop();
       showView('guide');
       guide = { title, name: guideDisplayName(title), tasks: true, sections: [] };
       flatSteps = [];
@@ -1144,15 +1383,21 @@ export async function bootApp(options = {}) {
     renderActiveView();
     guideView.scrollToCurrent();
 
-    // Auto-arm leaned-back modes inside Alt1
+    // Auto-arm leaned-back modes inside Alt1 + Vision Bridge when companion has Gemini key
+    let armed = false;
     if (prefs.autoArm && inAlt1()) {
-      if (prefs.overlayOn && globalThis.alt1?.permissionOverlay) overlay.start();
+      if (prefs.overlayOn && globalThis.alt1?.permissionOverlay) { overlay.start(); armed = true; }
       if ((prefs.assistOn || prefs.autoOn) && assistAvailable()) {
         assist.setAuto(!!prefs.autoOn);
         assist.start();
+        armed = true;
       }
-      renderActiveView();
     }
+    if (prefs.autoArm && prefs.visionBridge && companionHealth && companionHealth.visionAvailable && !guide.tasks) {
+      visionBridge.start();
+      armed = true;
+    }
+    if (armed) renderActiveView();
 
     enrichGuideExtras(guide, token);
   }
@@ -1210,6 +1455,13 @@ export async function bootApp(options = {}) {
       if ('overlayOn' in patch && activeView === 'guide') toggleOverlay(patch.overlayOn);
       if ('assistOn' in patch && activeView === 'guide') toggleAssist(patch.assistOn);
       if ('autoOn' in patch) assist.setAuto(!!patch.autoOn);
+      if ('visionBridge' in patch && activeView === 'guide' && guide && !guide.tasks) {
+        toggleVision(patch.visionBridge);
+      }
+      if ('visionIntervalMs' in patch && visionBridge.isRunning()) {
+        visionBridge.stop();
+        visionBridge.start();
+      }
       if ('overlayScale' in patch || 'overlayBg' in patch) {
         if (overlay.isRunning()) overlay.paint();
         paintSettingsOverlayPreview();
@@ -1292,6 +1544,7 @@ export async function bootApp(options = {}) {
     settingsModal.open({
       companion: companionHealth || { connected: false },
       settings: store.getPrefs(),
+      bridgeStatus: mergedBridgeStatus(),
     });
     paintSettingsOverlayPreview();
   }
@@ -1399,6 +1652,13 @@ export async function bootApp(options = {}) {
     onToggleOverlay: () => toggleOverlay(),
     onToggleAssist: () => toggleAssist(),
     onToggleAuto: () => toggleAuto(),
+    onToggleVision: () => toggleVision(),
+    onScanVisionNow: () => {
+      if (activeView === 'guide' && guide && !guide.tasks) {
+        visionBridge.triggerNow(true);
+      }
+    },
+    onUndoAutoAdvance: (decision) => undoAutoAdvance(decision),
     onToggleCompact() {
       store.updatePrefs({ compactMode: !store.getPrefs().compactMode });
       renderActiveView();
@@ -1543,6 +1803,7 @@ export async function bootApp(options = {}) {
       if (typeof closeHotkeys === 'function') { closeHotkeys(); closeHotkeys = null; }
       overlay.stop();
       assist.stop();
+      visionBridge.stop();
       if (typeof homeView.destroy === 'function') homeView.destroy();
       if (typeof guideView.destroy === 'function') guideView.destroy();
       if (typeof mapPanel.destroy === 'function') mapPanel.destroy();
@@ -1628,6 +1889,7 @@ export async function bootApp(options = {}) {
     api,
     overlay,
     assist,
+    visionBridge,
     backpack,
     homeView,
     guideView,

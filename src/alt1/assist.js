@@ -1,6 +1,7 @@
 import { ALT1_COLORS, mixColor } from "../palette.js";
 import { detectQuestEventFromLine } from "./autoQuestDetect.js";
 import { stepKey } from "../parser/tasks.js";
+import { cleanNpcNames, createProgressEngine, matchDialogueLookahead, matchChatLookahead, matchJournalObjective } from "./progressEngine.js";
 const HL_BRIGHT = ALT1_COLORS.hlBright ?? mixColor(56,189,248);
 const HL_INNER = ALT1_COLORS.hlInner ?? mixColor(245,184,65);
 const HL_DIM = mixColor(12,24,38);
@@ -31,22 +32,11 @@ export function chatGotItem(step, line) {
 // Extract the named person from the guide's instruction. This is only a
 // safety gate for dialogue matching and Auto mode: a readable, conflicting
 // dialogue title must not be accepted as this step's conversation.
+// "Talk to him again for the Translation." names nobody (a pronoun), and
+// "Return to Asgarnia Smith with the book." names "Asgarnia Smith": the
+// trailing clause is what you do there, not part of the name.
 export function npcNamesForText(text) {
-	var names = [];
-	var patterns = [
-		/(?:talk|speak)\s+to\s+(?:the\s+)?(.+?)(?=\s+(?:in|on|at|near|next to|east|west|north|south|outside|inside|by)\b|[,.]|$)/i,
-		/return\s+to\s+(?:the\s+)?(.+?)(?=[,.]|$)/i,
-		/give\s+.+?\s+to\s+(?:the\s+)?(.+?)(?=\s+(?:in|on|at|near|next to|east|west|north|south|outside|inside|by)\b|[,.]|$)/i
-	];
-	patterns.forEach(function (re) {
-		var m = re.exec(text || "");
-		if (!m) return;
-		var name = m[1].replace(/\s+/g, " ").trim();
-		// Generic instructions cannot identify a particular NPC.
-		if (!name || /^(any|a|one of|some)\b/i.test(name)) return;
-		if (names.indexOf(name) === -1) names.push(name);
-	});
-	return names;
+	return cleanNpcNames({ text: text || "" });
 }
 
 export function normNpcName(name) {
@@ -119,9 +109,10 @@ export function requiredConversations(chatField) {
 		nums.push(m ? +m[1] : 0);
 	});
 	if (nums.length < 2) return 1;
-	var sorted = nums.slice().sort(function (a, b) { return a - b; });
-	for (var i = 0; i < sorted.length; i++) {
-		if (sorted[i] !== i + 1) return 1; // not a full 1..N enumeration
+	// Listed in screen order, 1..N. Out of order ("2 Buy a drink / 1 Buy a
+	// beer", Desert Treasure's bartender) is two screens of one conversation.
+	for (var i = 0; i < nums.length; i++) {
+		if (nums[i] !== i + 1) return 1; // not a full 1..N enumeration
 	}
 	return nums.length;
 }
@@ -465,7 +456,7 @@ export function highlightShapes(x, y, w, h, optionIndex) {
 }
 export function createConversationTracker() {
 	var convo = { key: null, seen: 0, gone: 0, evidence: null, required: 1, completions: 0,
-		maxSeq: -1, lastSeq: -1, holds: 0, seqAtHold: -1 };
+		maxSeq: -1, lastSeq: -1, holds: 0, seqAtHold: -1, finalSeen: false };
 	function convoObserve(key, dialogVisible, matchedTarget, required, seq) {
 		if (convo.key !== key) {
 			convo.key = key;
@@ -478,12 +469,14 @@ export function createConversationTracker() {
 			convo.lastSeq = -1;
 			convo.holds = 0;
 			convo.seqAtHold = -1;
+			convo.finalSeen = false;
 		}
 		if (dialogVisible) {
 			convo.seen++;
 			convo.gone = 0;
 			if (matchedTarget) {
 				convo.evidence = matchedTarget;
+				if (matchedTarget.final) convo.finalSeen = true;
 				if (required && (matchedTarget.subIndex === null || matchedTarget.subIndex === undefined) &&
 					required > convo.required) {
 					convo.required = required;
@@ -503,7 +496,12 @@ export function createConversationTracker() {
 			}
 			return null;
 		}
-		if (convo.seen >= 2) {
+		// Two visible samples guard against a 1-frame flicker. A fast click
+		// (options shown for a single sample) is enough once that sample
+		// positively matched the chain's final pick.
+		var confirmed = convo.seen >= 1 && !!convo.evidence && convo.finalSeen &&
+			(convo.lastSeq < 0 || convo.maxSeq >= convo.lastSeq);
+		if (convo.seen >= 2 || confirmed) {
 			convo.gone++;
 			if (convo.gone >= 3) {
 				var ev = convo.evidence;
@@ -529,6 +527,7 @@ export function createConversationTracker() {
 				convo.seen = 0;
 				convo.gone = 0;
 				convo.evidence = null;
+				convo.finalSeen = false;
 				if (!ev || ev.key !== key) return { none: true };
 				// Sub-steps are granular already — tick directly.
 				if (ev.subIndex !== null && ev.subIndex !== undefined) return ev;
@@ -697,18 +696,25 @@ function completesGuide(line, guide) {
 export function createAssistEngine(deps = {}) {
 	const alt1 = deps.alt1 || globalThis.alt1, A1lib = deps.A1lib || globalThis.A1lib;
 	const inAlt1 = () => !!alt1;
-	const ASSIST_INTERVAL_MS = 200, CHAT_EVERY = 7, CONVO_EVERY = 3;
+	const ASSIST_INTERVAL_MS = 200, CHAT_EVERY = 7, CONVO_EVERY = 3, FOCUS_EXPIRY_TICKS = 15;
 	const {convoObserve,convo} = createConversationTracker();
 	const currentStep = deps.currentStep || deps.getCurrentStep || (() => null);
 	const isSubDone = deps.isSubDone || (() => false);
+	const isDoneFn = step => !!(deps.isDone?.(step) ?? deps.isStepDone?.(step) ?? false);
+	const lookaheadAutoSkip = () => deps.getLookaheadAutoSkip?.() ?? true;
+	const progress = createProgressEngine({getSteps: () => deps.getFlatSteps?.() || [], isDone: isDoneFn});
 	let autoOverride, assistTimer=null, assistTickN=0, chatFound=false, chatScanMisses=0, dialogEverFound=false;
 	let reacquireReaders=false, dialogReader, chatReader, baselineRead=false, gatherKey, presence=null, pending=false, generation=0;
 	const seen = new Set();
 	let stampedBatch = [];
 	let evidenceStep, sample=null, nullReads=0, presentReads=0;
 	let activeGuide = null;
+	// The step the on-screen conversation belongs to (may be ahead of the
+	// current step), and every option-key's pick on the last options screen.
+	let focus = null, pendingHits = {}, noDialogTicks = 0;
+	let lastImg = null, lastImgAt = 0, lastChatLines = [], lastSignalTick = 0;
 	const auto = () => autoOverride ?? deps.getAuto?.() ?? deps.auto ?? false;
-	const tel={running:false,auto:false,state:"paused",statusText:"PAUSED",matchedOptionIdx:-1,matchedOptionText:"",chainIndex:-1,chainTotal:0,chatFound:false,dialogFound:false,lastAutoTick:null,dialogTitle:""};
+	const tel={running:false,auto:false,state:"paused",statusText:"PAUSED",matchedOptionIdx:-1,matchedOptionText:"",chainIndex:-1,chainTotal:0,chatFound:false,dialogFound:false,lastAutoTick:null,dialogTitle:"",focusOffset:0,focusSource:""};
 	const setDone=(step,value)=>{tel.lastAutoTick=Date.now();deps.setDone?.(step,value);};
 	const setSubDone=(step,k,value)=>{tel.lastAutoTick=Date.now();deps.setSubDone?.(step,k,value);};
 	function setAssistStatus(msg) {
@@ -720,6 +726,29 @@ export function createAssistEngine(deps = {}) {
 	}
 	function resetEvidence() {
 		seen.clear(); stampedBatch=[]; sample=null; presentReads=0; convo.key=null; optScreen.key=null; gatherKey=null; presence=null; generation++; pending=false;
+		focus=null; pendingHits={};
+	}
+	// Flat guide steps and the current step's index in them. Without a flat
+	// list (or when the step isn't in it) the lookahead window is just the
+	// current step, i.e. the original single-step behaviour.
+	function stepWindow(step) {
+		const list = progress.steps();
+		if (step && list.length) {
+			const idx = progress.indexOf(step, list);
+			if (idx !== -1) return {list, idx};
+		}
+		return step ? {list:[step], idx:0} : {list:[], idx:-1};
+	}
+	// Tick the steps a lookahead decision passed over (and optionally the
+	// matched step itself), log it, and tell the host.
+	function applyAdvance(list, fromIdx, decision, tickTarget) {
+		const target = list[decision.stepIndex];
+		const skippedSteps = (decision.skippedIndices || []).map(i => list[i]).filter(Boolean);
+		skippedSteps.forEach(s => setDone(s, true));
+		if (tickTarget && target) setDone(target, true);
+		progress.record(fromIdx, decision);
+		deps.onAutoAdvance?.({step: target, skippedSteps, source: decision.source, reason: decision.reason,
+			confidence: decision.confidence, ticked: !!tickTarget});
 	}
 	const gatherEnabled = () => auto() && (deps.getGatherWatch?.() ?? deps.getPrefs?.()?.gatherWatch ?? deps.gatherWatch);
 	const gatherIdentity = step => step && stepKey(step) + "|" + step.text;
@@ -765,6 +794,27 @@ export function createAssistEngine(deps = {}) {
 		}
 	}
 	const { optScreen, screenIndexFor, screenIndexGone, screenIndexNoOptions } = createOptionTracker();
+	// One option tracker for the whole conversation; option keys are
+	// namespaced per step so every lookahead step keeps its own pointer.
+	const SCREEN_KEY = "dialogue";
+	function advancePendingHits() {
+		for (const k of Object.keys(pendingHits)) {
+			if (pendingHits[k] >= 0) optScreen.nextCand[k] = Math.max(optScreen.nextCand[k] || 0, pendingHits[k] + 1);
+		}
+		pendingHits = {};
+	}
+	function trackScreen(opts) {
+		const prevKey = optScreen.key, prevIdx = optScreen.idx;
+		const idx = screenIndexFor(SCREEN_KEY, opts);
+		if (prevKey !== SCREEN_KEY) pendingHits = {};
+		else if (idx !== prevIdx) advancePendingHits();
+		return idx;
+	}
+	function trackNoOptions() {
+		const before = optScreen.sig;
+		screenIndexNoOptions();
+		if (optScreen.key !== null && before !== null && optScreen.sig === null) advancePendingHits();
+	}
 	function clearAssistOverlay() {
 		if (!inAlt1() || !alt1.permissionOverlay) return;
 		try {
@@ -837,13 +887,17 @@ export function createAssistEngine(deps = {}) {
 			evidenceStep = key;
 		}
 	}
+	function visionHint() {
+		try { return deps.getVisionHint?.() || null; } catch { return null; }
+	}
 	function assistTick() {
 		const guide = deps.getGuide?.() ?? deps.guide;
 		const identity = guide?.title ?? guide?.name ?? guide;
 		if (activeGuide !== identity) { resetEvidence(); baselineRead=false; activeGuide=identity; }
 		syncStep(guide && currentStep());
 		const autoAdvance = auto();
-		Object.assign(tel,{matchedOptionIdx:-1, matchedOptionText:"",chainIndex:-1,chainTotal:0,dialogFound:false,dialogTitle:""});
+		const skipAllowed = autoAdvance && lookaheadAutoSkip();
+		Object.assign(tel,{matchedOptionIdx:-1, matchedOptionText:"",chainIndex:-1,chainTotal:0,dialogFound:false,dialogTitle:"",focusOffset:0,focusSource:""});
 		if (alt1.rsLinked === false || !alt1.permissionPixel) {
 			clearAssistOverlay(); resetEvidence();
 			reacquireReaders=true; chatFound=false; dialogEverFound=false; chatScanMisses=0; baselineRead=false; seen.clear();
@@ -855,6 +909,7 @@ export function createAssistEngine(deps = {}) {
 		var img;
 		try {
 			img = A1lib.captureHoldFullRs();
+			lastImg = img; lastImgAt = Date.now();
 		} catch (e) {
 			setAssistStatus("Assist: could not capture the game screen.");
 			return;
@@ -879,11 +934,13 @@ export function createAssistEngine(deps = {}) {
 					}
 					lines = lines || [];
 					// A step with no dialogue ("steal a cowbell", GitHub #3) is
-					// done when the game says you got what it asks for.
+					// done when the game says you got what it asks for — the
+					// current step, or one a few steps ahead (travel steps in
+					// between leave no chat trace).
 					const freshLines = [];
 					stampedBatch = [];
-					var getStep = guide && autoAdvance ? currentStep() : null;
-					if (getStep && (getStep.chat || (getStep.subs || getStep.sub || []).length || /\b(?:and then|then)\b/i.test(getStep.text))) getStep = null;
+					var chatWin = guide && autoAdvance ? stepWindow(currentStep()) : null;
+					if (chatWin && chatWin.idx < 0) chatWin = null;
 					for (var i = 0; i < lines.length; i++) {
 						// "Quest complete" in chat says nothing about an area task tier.
 						const line = (typeof lines[i] === "string" ? lines[i] : lines[i]?.text || "").trim();
@@ -894,104 +951,153 @@ export function createAssistEngine(deps = {}) {
 						if (!fresh) continue;
 						freshLines.push(lines[i]);
 						if (completesGuide(line, guide)) {
-							deps.markQuestComplete?.(); getStep = null;
+							deps.markQuestComplete?.(); chatWin = null;
 						}
-						var got = getStep && chatMatchesStepTrigger(getStep, line);
-						if (got) {
-							setDone(getStep, true);
-							setAssistStatus("Assist: chat confirmed " + got + " — step ticked automatically.");
-							getStep = null;
+						var hit = chatWin && matchChatLookahead(chatWin.list, chatWin.idx, line, isDoneFn);
+						if (hit && (!hit.skippedIndices.length || skipAllowed)) {
+							applyAdvance(chatWin.list, chatWin.idx, hit, true);
+							setAssistStatus("Assist: chat confirmed " + hit.trigger + " — step ticked automatically." +
+								(hit.skippedIndices.length ? " (" + hit.skippedIndices.length + " earlier step" +
+									(hit.skippedIndices.length > 1 ? "s" : "") + " completed)" : ""));
+							chatWin = null;
 						}
 					}
-					if (freshLines.length) deps.onChatLines?.(freshLines);
+					if (freshLines.length) {
+						lastSignalTick = assistTickN;
+						lastChatLines = lastChatLines.concat(freshLines.map(l => typeof l === "string" ? l : l?.text || "")).slice(-20);
+						deps.onChatLines?.(freshLines);
+					}
 				}
 			}
 		} catch (e) { /* chat reading is best-effort */ }
 
-		// Highlight dialogue options for the current step and its unchecked
-		// sub-steps; auto-tick whichever one the finished conversation was for.
+		// Highlight dialogue options for the step the conversation belongs to
+		// (the current step or one up to six ahead) and auto-tick it when the
+		// conversation finishes. Runs even when the current step has no chat:
+		// chatless "Talk to X" steps and lookahead both need the dialogue.
 		if (!guide) { clearAssistOverlay(); setAssistStatus("PAUSED"); return; }
 		var step = currentStep();
 		syncStep(step);
 		watchGather(step);
-		var targets = step ? assistTargets(step, function (k) { return isSubDone(step, k); }) : [];
-		if (!step || !targets.length) {
+		if (!step) {
 			clearAssistOverlay();
 			setAssistStatus("Assist: on — current step has no dialogue options" + (chatFound ? "; watching chat." : "."));
 			return;
 		}
+		var win = stepWindow(step);
+		var targets = assistTargets(step, function (k) { return isSubDone(step, k); });
 		try {
 			var pos = dialogReader.find(img);
 			tel.dialogFound = !!pos;
 			if (pos) dialogEverFound = true;
+			var dlg = pos ? dialogReader.read(img) : null;
+			tel.dialogTitle = dlg?.title || "";
+			const hint = visionHint();
+			const title = dlg?.title || hint?.speaker || "";
+			const dialogVisible = !!pos || !!hint?.speaker;
+			if (dialogVisible) { noDialogTicks = 0; lastSignalTick = assistTickN; } else noDialogTicks++;
 
-			// Read the dialogue and match options against the step targets
-			// FIRST — the result doubles as auto-tick evidence.
-			var dlg = null;
-			var allMatches = [];
-			var matchedTarget = null;
-			if (pos) {
-				dlg = dialogReader.read(img);
-				tel.dialogTitle = dlg?.title || "";
-				if (dlg && dlg.opts && dlg.opts.length) {
-					var scrIdx = screenIndexFor(stepKey(step), dlg.opts);
-					targets.forEach(function (t) {
-						// Shared prompts (notably the Merchant's trial) occur with
-						// several NPCs. A readable, different speaker is not proof
-						// that this particular guide step was completed.
-						if (dialogTitleConflicts(t, dlg.title)) return;
-						var m = matchOptions(t.chat, dlg.opts, scrIdx, optScreen.nextCand[t.optionKey] || 0);
-						if (m.length && !matchedTarget) matchedTarget = t;
-						m.forEach(function (o) {
-							if (allMatches.indexOf(o) === -1) allMatches.push(o);
-						});
-					});
-					if (matchedTarget) {
-						optScreen.matchedCand = matchedCandIndex(matchedTarget.chat, dlg.opts, scrIdx,
-							optScreen.nextCand[matchedTarget.optionKey] || 0);
-						optScreen.matchedTarget = matchedTarget.optionKey;
-						tel.chainIndex = optScreen.matchedCand;
-						tel.chainTotal = matchedTarget.chat.split(" / ").length;
-						tel.matchedOptionIdx = dlg.opts.indexOf(allMatches[0]);
-						tel.matchedOptionText = allMatches[0]?.text || "";
-					}
-				} else if (dlg && dlg.text) {
-					// A selected answer normally opens a response screen before
-					// returning to its options. Count that transition even if the
-					// returning menu is byte-for-byte identical (Red Raktuber).
-					screenIndexNoOptions();
+			// A remembered focus lasts while its conversation does.
+			if (focus) {
+				const fi = progress.indexOf(focus.step, win.list);
+				if (fi < 0 || fi < win.idx || isDoneFn(focus.step) || noDialogTicks > FOCUS_EXPIRY_TICKS) focus = null;
+				else focus.idx = fi;
+			}
+
+			var match = null;
+			const hasOpts = !!(dlg && dlg.opts && dlg.opts.length);
+			var scrIdx;
+			if (hasOpts) scrIdx = trackScreen(dlg.opts);
+			else if (dlg && dlg.text) {
+				// A selected answer normally opens a response screen before
+				// returning to its options. Count that transition even if the
+				// returning menu is byte-for-byte identical (Red Raktuber).
+				trackNoOptions();
+			}
+			if (dialogVisible && (hasOpts || title)) {
+				match = matchDialogueLookahead(win.list, focus ? focus.idx : win.idx,
+					{opts: hasOpts ? dlg.opts : [], title, text: dlg?.text || ""},
+					{isDone: isDoneFn, isSubDone, screenIdx: scrIdx, allSteps: win.list,
+						candStart: k => optScreen.nextCand[k] || 0});
+				// Scanning from a remembered focus: what's skipped is still
+				// measured from the current step.
+				if (match && focus && match.stepIndex > win.idx) {
+					const skipped = [];
+					for (let i = win.idx; i < match.stepIndex; i++) if (!isDoneFn(win.list[i])) skipped.push(i);
+					match.skippedIndices = skipped;
 				}
 			}
+			const outOfOrder = !!(match && match.skippedIndices.length);
+			if (match) {
+				const fstep = win.list[match.stepIndex];
+				const fkey = stepKey(fstep);
+				if (!focus || focus.key !== fkey) {
+					focus = {step: fstep, key: fkey, idx: match.stepIndex, fromIdx: win.idx, skipped: match.skippedIndices.map(i => win.list[i]),
+						decision: match, applied: false};
+				} else {
+					focus.decision = match;
+				}
+				tel.focusOffset = match.stepIndex - win.idx;
+				tel.focusSource = match.source;
+				// Strong options for a later step: the steps in between were
+				// done (you walked there), so tick them now and keep going.
+				if (outOfOrder && skipAllowed && match.source === "dialogue-option" && !focus.applied) {
+					applyAdvance(win.list, win.idx, match, false);
+					focus.applied = true;
+					focus.skipped = [];
+					evidenceStep = fkey;
+				}
+				if (match.target) {
+					optScreen.matchedCand = match.candIndex;
+					optScreen.matchedTarget = match.target.optionKey;
+					pendingHits = {};
+					(match.hits || []).forEach(h => { pendingHits[h.target.optionKey] = h.candIndex; });
+					tel.chainIndex = match.candIndex >= 0 ? (match.target.chainOffset || 0) + match.candIndex : -1;
+					tel.chainTotal = match.target.chainTotal || match.target.chat.split(" / ").length;
+					tel.matchedOptionIdx = dlg.opts.indexOf(match.matches[0]);
+					tel.matchedOptionText = match.matches[0]?.text || "";
+				}
+			}
+			var allMatches = match ? match.matches : [];
 
 			// Auto-tick only with evidence: the conversation that just
-			// ended must have shown one of this step's expected options.
-			// Keep a match until the next 600ms conversation sample, even
-			// when the player picks an option before that sample arrives.
-			if (autoAdvance && matchedTarget) {
+			// ended must have shown one of this step's expected options (or,
+			// for a chatless "Talk to X" step, X's own dialogue). Keep a
+			// match until the next 600ms conversation sample, even when the
+			// player picks an option before that sample arrives.
+			if (autoAdvance && match && (!outOfOrder || skipAllowed)) {
 				var reqConv = 1;
 				var seq = null;
-				if (matchedTarget.subIndex === null) {
-					reqConv = requiredConversations(matchedTarget.chat);
+				const t = match.target;
+				if (t && t.subIndex === null) {
+					reqConv = requiredConversations(t.chat);
 					// Gate only single-conversation, multi-pick parent chains:
-					// require the LAST pick before ticking so a mid-chain
-					// vanish (Rune Memories' quest-offer window) can't finish
-					// the step early. Enumerated (multi-conversation) steps and
-					// single picks are left exactly as before.
-					if (reqConv === 1 && dlg && dlg.opts && dlg.opts.length) {
-						var lastCand = lastMatchableCand(matchedTarget.chat);
-						if (lastCand >= 1) {
-							seq = { index: optScreen.matchedCand, last: lastCand };
-						}
+					// require the LAST pick (of the branch being followed)
+					// before ticking so a mid-chain vanish (Rune Memories'
+					// quest-offer window) can't finish the step early.
+					if (reqConv === 1 && hasOpts) {
+						var lastCand = lastMatchableCand(t.chat);
+						if (lastCand >= 1) seq = { index: match.candIndex, last: lastCand };
 					}
 				}
-				sample = {target:{key:stepKey(step), subIndex:matchedTarget.subIndex}, reqConv, seq};
+				// "final": this screen positively matched the chain's last pick,
+				// so one sample is enough evidence for a fast click.
+				var finalCand = t ? lastMatchableCand(t.chat) : -1;
+				var isFinal = finalCand >= 0 && match.candIndex >= finalCand;
+				sample = {target:{key:focus.key, subIndex: t ? t.subIndex : null, final: isFinal}, reqConv, seq};
 			}
-			if (autoAdvance && assistTickN % CONVO_EVERY === 0) {
-				const evidence = sample?.target.key === stepKey(step) ? sample : null;
+			if (autoAdvance && assistTickN % CONVO_EVERY === 0 && (focus || targets.length)) {
+				const convoKey = focus ? focus.key : stepKey(step);
+				const fstep = focus ? focus.step : step;
+				const evidence = sample?.target.key === convoKey ? sample : null;
 				sample = null;
-				var res = convoObserve(stepKey(step), !!pos || !!evidence, evidence?.target, evidence?.reqConv, evidence?.seq);
+				var res = convoObserve(convoKey, dialogVisible || !!evidence, evidence?.target, evidence?.reqConv, evidence?.seq);
 				if (res) {
+					const done = focus;
+					if (!res.held) focus = null;
 					clearAssistOverlay();
+					const ahead = done && done.skipped.length && skipAllowed;
+					const decision = done ? done.decision : null;
 					if (res.held) {
 						setAssistStatus("Assist: conversation paused mid-chain (" + res.reached + "/" +
 							res.total + " picks) — waiting for it to continue before ticking.");
@@ -1001,10 +1107,12 @@ export function createAssistEngine(deps = {}) {
 						setAssistStatus("Assist: conversation done — " + res.partial + "/" + res.required +
 							" of this step's dialogue options completed. Talk again for the next one.");
 					} else if (res.subIndex !== null && res.subIndex !== undefined) {
-						setSubDone(step, res.subIndex, true);
+						if (ahead) applyAdvance(win.list, win.idx, Object.assign({}, decision,
+							{skippedIndices: done.skipped.map(s => progress.indexOf(s, win.list)).filter(i => i >= 0)}), false);
+						setSubDone(fstep, res.subIndex, true);
 						tel.matchedOptionIdx=-1; tel.chainIndex=-1; setAssistStatus("Assist: conversation finished — sub-step ticked automatically.");
 						return;
-					} else if (autoTickBlockedBySubs(step, function (k) { return isSubDone(step, k); })) {
+					} else if (autoTickBlockedBySubs(fstep, function (k) { return isSubDone(fstep, k); })) {
 						// Hold only for unticked sub-steps that have their OWN
 						// dialogue (separate conversations still to do). A
 						// chatless sub is an informational note (Rune Mysteries'
@@ -1013,8 +1121,14 @@ export function createAssistEngine(deps = {}) {
 						// ticks it along with the step.
 						setAssistStatus("Assist: conversation finished — but this step has unticked dialogue sub-steps, so it was not completed automatically.");
 					} else {
-						setDone(step, true);
-						setAssistStatus("Assist: conversation finished — step ticked automatically.");
+						const skippedIdx = ahead ? done.skipped.map(s => progress.indexOf(s, win.list)).filter(i => i >= 0) : [];
+						const fi = progress.indexOf(fstep, win.list);
+						const finished = Object.assign({source: "dialogue-option", confidence: 0.9, reason: "conversation finished"},
+							decision || {}, {stepIndex: fi, skippedIndices: skippedIdx});
+						if (fi >= 0) applyAdvance(win.list, win.idx, finished, true);
+						else setDone(fstep, true);
+						setAssistStatus("Assist: conversation finished — step ticked automatically." +
+							(skippedIdx.length ? " (" + skippedIdx.length + " earlier step" + (skippedIdx.length > 1 ? "s" : "") + " completed)" : ""));
 						return;
 					}
 					return;
@@ -1025,14 +1139,17 @@ export function createAssistEngine(deps = {}) {
 				screenIndexGone();
 				clearAssistOverlay();
 				if (!autoAdvance || !convo.gone) {
-					setAssistStatus("Assist: on — waiting for a dialogue box. Target: " +
-						targets.map(function (t) { return t.chat; }).join(" | "));
+					setAssistStatus(targets.length ? "Assist: on — waiting for a dialogue box. Target: " +
+						targets.map(function (t) { return t.chat; }).join(" | ") :
+						"Assist: on — current step has no dialogue options" + (chatFound ? "; watching chat." : "."));
 				}
 				return;
 			}
-			if (!dlg || !dlg.opts || !dlg.opts.length) {
+			if (!hasOpts) {
 				clearAssistOverlay();
-				setAssistStatus("Assist: dialogue open, no options readable yet.");
+				setAssistStatus(match && match.source === "npc-title" ?
+					"Assist: talking to " + title + " — the step ticks when the conversation ends." :
+					"Assist: dialogue open, no options readable yet.");
 				return;
 			}
 			if (allMatches.length && allOptionsMatched(allMatches, dlg.opts)) {
@@ -1043,7 +1160,11 @@ export function createAssistEngine(deps = {}) {
 				drawOptionBoxes(allMatches, pos, img, dlg.opts);
 				setAssistStatus("Assist: highlighted \"" +
 					(allMatches[0].text || ("option " + (dlg.opts.indexOf(allMatches[0]) + 1))) + "\"" +
-					(matchedTarget.subIndex !== null ? " (sub-step)" : ""));
+					(match.target && match.target.subIndex !== null ? " (sub-step)" : "") +
+					(tel.focusOffset > 0 ? " (step +" + tel.focusOffset + " ahead)" : ""));
+			} else if (!targets.length && !focus) {
+				clearAssistOverlay();
+				setAssistStatus("Assist: on — current step has no dialogue options" + (chatFound ? "; watching chat." : "."));
 			} else {
 				clearAssistOverlay();
 				setAssistStatus("Assist: no option matched — read: " +
@@ -1057,7 +1178,7 @@ export function createAssistEngine(deps = {}) {
 	function stop() {
 		clearInterval(assistTimer); assistTimer=null;
 		resetEvidence(); chatFound=false; dialogEverFound=false; chatScanMisses=0; baselineRead=false; seen.clear();
-		Object.assign(tel,{matchedOptionIdx:-1,matchedOptionText:"",chainIndex:-1,chainTotal:0,dialogTitle:"",dialogFound:false});
+		Object.assign(tel,{matchedOptionIdx:-1,matchedOptionText:"",chainIndex:-1,chainTotal:0,dialogTitle:"",dialogFound:false,focusOffset:0,focusSource:""});
 		clearAssistOverlay(); setAssistStatus("PAUSED");
 	}
 	function initReaders() {
@@ -1073,26 +1194,30 @@ export function createAssistEngine(deps = {}) {
 		if (!dialogReader) return false;
 		assistTickN=0; assistTimer=setInterval(assistTick,ASSIST_INTERVAL_MS); assistTick(); return true;
 	}
+	// The frame this tick already captured, so the Vision Bridge doesn't grab
+	// a second one; captures fresh only when the last is over a second old.
+	function captureLastFrame() {
+		if (lastImg && Date.now() - lastImgAt < 1000) return lastImg;
+		try {
+			if (!A1lib?.captureHoldFullRs) return lastImg;
+			lastImg = A1lib.captureHoldFullRs(); lastImgAt = Date.now();
+		} catch { /* keep the previous frame */ }
+		return lastImg;
+	}
+	function getSignals() {
+		return {chatFound, dialogFound: tel.dialogFound, dialogTitle: tel.dialogTitle, lastChatLines: lastChatLines.slice(),
+			ticksSinceSignal: assistTickN - lastSignalTick, running: assistTimer !== null, auto: auto()};
+	}
+	// Quest Journal / Activity Tracker text: jump to the stage it describes.
+	function observeJournal(text) {
+		const step = currentStep();
+		const win = stepWindow(step);
+		if (win.idx < 0) return null;
+		const r = matchJournalObjective(win.list, win.idx, text, {isDone: isDoneFn});
+		if (r && r.skippedIndices.length && auto() && lookaheadAutoSkip()) applyAdvance(win.list, win.idx, r, false);
+		return r;
+	}
 	return {start,stop,tick:assistTick,isRunning:()=>assistTimer!==null,getTelemetry:()=>({...tel}),
+		captureLastFrame,getSignals,observeJournal,getDecisionLog:()=>progress.getDecisionLog(),
 		setAuto(value){autoOverride=!!value;resetEvidence();setAssistStatus(assistTimer ? "WATCHING" : "PAUSED");}};
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

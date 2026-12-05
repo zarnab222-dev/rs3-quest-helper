@@ -1,4 +1,5 @@
 import { applyProgressRemovals, mergeProgress } from '../src/storage.js';
+import { createVisionBridgeService } from './bridge.mjs';
 import http from 'node:http';
 import { createReadStream, realpathSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
@@ -20,6 +21,8 @@ const types = {
   '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.woff2': 'font/woff2',
 };
 const loopbackHost = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+// Bridge routes trigger screen capture and paid vision calls: no opaque `null` origins.
+const loopbackOrigin = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):\d+$/i;
 const uncachedBytes = Symbol('uncached image');
 const safeKey = key => !['__proto__', 'constructor', 'prototype'].includes(key);
 const cleanJson = (key, value) => safeKey(key) ? value : undefined;
@@ -75,12 +78,12 @@ function json(res, value, status = 200) {
   res.writeHead(status, { 'Content-Type': types['.json'], 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(value));
 }
-async function body(req, reviver) {
+async function body(req, reviver, limit = 5 * 1024 * 1024) {
   const chunks = [];
   let size = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > 5 * 1024 * 1024) { req.resume(); throw problem(413, 'body exceeds 5 MB'); }
+    if (size > limit) { req.resume(); throw problem(413, 'body exceeds ' + Math.round(limit / 1048576) + ' MB'); }
     chunks.push(chunk);
   }
   try {
@@ -98,7 +101,9 @@ function sendFile(res, file, contentType, head = false) {
   stream.on('error', () => res.destroy()).pipe(res);
 }
 
-export function createServer({ dataDir = path.join(root, 'data'), distDir = path.join(root, 'dist'), fetchImpl = fetch } = {}) {
+export function createServer({ dataDir = path.join(root, 'data'), distDir = path.join(root, 'dist'), fetchImpl = fetch,
+  bridgeFetchImpl = fetchImpl, bridgeApiKey, bridgeCaptureFn, bridgeModel, bridge } = {}) {
+  bridge ||= createVisionBridgeService({ fetchImpl: bridgeFetchImpl, apiKey: bridgeApiKey, model: bridgeModel, captureFn: bridgeCaptureFn });
   dataDir = path.resolve(dataDir);
   const stateFile = path.join(dataDir, 'state.json');
   const cache = path.join(dataDir, 'cache');
@@ -208,9 +213,10 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
       res.setHeader('Vary', 'Origin');
       const origin = req.headers.origin;
       if (origin !== undefined) {
-        if (origin !== 'null' && !(origin.startsWith('http://') && loopbackHost.test(origin.slice(7)))) {
-          throw problem(403, 'loopback origin required');
-        }
+        const allowed = route.startsWith('/api/bridge/')
+          ? loopbackOrigin.test(origin)
+          : origin === 'null' || (origin.startsWith('http://') && loopbackHost.test(origin.slice(7)));
+        if (!allowed) throw problem(403, 'loopback origin required');
         res.setHeader('Access-Control-Allow-Origin', origin);
       }
       res.setHeader('Access-Control-Allow-Methods', 'GET,PUT,PATCH,POST,OPTIONS');
@@ -219,8 +225,8 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
       if (route === '/api/health' && method === 'GET') {
         let files = [];
         try { files = await fs.readdir(cache, { recursive: true, withFileTypes: true }); } catch (err) { if (err.code !== 'ENOENT') throw err; }
-        return json(res, { ok: true, pid: process.pid, version: '2.0.0', uptimeSec: Math.floor((Date.now()-started)/1000), companion: true,
-          ttsAvailable: Boolean(process.env.GEMINI_API_KEY), hotkeysConnected: lastHotkeyHeartbeat !== null && Date.now()-lastHotkeyHeartbeat < 60000,
+        return json(res, { ok: true, pid: process.pid, version: '2.1.0', uptimeSec: Math.floor((Date.now()-started)/1000), companion: true,
+          ttsAvailable: Boolean(process.env.GEMINI_API_KEY), visionAvailable: bridge.isAvailable(), bridgeProtocol: 1, hotkeysConnected: lastHotkeyHeartbeat !== null && Date.now()-lastHotkeyHeartbeat < 60000,
           lastHotkeyHeartbeat, eventClients: clients.size, cacheEntries: files.filter(f => f.isFile() && f.name.endsWith('.json')).length, dataDir });
       }
       if (route === '/api/state' && ['GET','PUT','PATCH'].includes(method)) {
@@ -328,6 +334,15 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
         }
         return json(res, { ok: true });
       }
+      if (route === '/api/bridge/observe' && method === 'POST') {
+        return json(res, await bridge.observe(await body(req, cleanJson, 3 * 1024 * 1024)));
+      }
+      if (route === '/api/bridge/status' && method === 'GET') return json(res, { ok: true, ...bridge.getStatus() });
+      if (route === '/api/bridge/reset' && method === 'POST') {
+        const input = await body(req, cleanJson, 64 * 1024).catch(err => { if (err.status === 400) return {}; throw err; });
+        return json(res, bridge.reset(input.questName));
+      }
+      if (route === '/api/bridge/frame' && method === 'GET') return json(res, await bridge.captureFrame());
       if (route === '/api/cache/clear' && method === 'POST') {
         await fs.rm(cache, { recursive: true, force: true });
         return json(res, { ok: true });

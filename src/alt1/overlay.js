@@ -37,7 +37,17 @@ export function overlayCardPos(w, h, prefs = {}, alt1 = globalThis.alt1 || {}) {
 }
 
 const gold = PALETTE.gold || "#f5b841", cyan = PALETTE.cyan || "#38bdf8", muted = PALETTE.muted || "#94a3b8";
+const cyanLight = PALETTE.cyanLight || "#67e8f9", base = PALETTE.base || "#0f1419";
 const main = "#f8fafc";
+
+// Vision-read dialogue option, e.g. when UI scaling keeps DialogReader from boxing the button.
+export function visionOptionLabel(opt) {
+	if (!opt || typeof opt !== "object") return null;
+	const text = String(opt.text || "").replace(/\s+/g, " ").trim();
+	const key = Number(opt.index);
+	if (!text && !(key > 0)) return null;
+	return "▶ PRESS " + (key > 0 ? "[" + key + "]" : "") + (text ? (key > 0 ? ": " : "") + text : "");
+}
 
 export function renderOverlayCard(step,nextStep,doneCount,total,opts={}) {
 	const prefs=opts.prefs || opts;
@@ -84,9 +94,11 @@ export function renderOverlayCard(step,nextStep,doneCount,total,opts={}) {
 	if(windowed.after) row("… "+windowed.after+" more",muted,12);
 	const needed=opts.sectionItems || opts.guide?.sections?.[step?.sectionIndex]?.needed;
 	if(needed?.length) row("Items · "+needed.join(", "),gold,12);
-	// Reserve the footer before trimming detail rows to the logical canvas limit.
+	const pressLabel=visionOptionLabel(tel.visionOption);
+	const bannerHeight=pressLabel?30:0;
+	// Reserve the footer and banner before trimming detail rows to the logical canvas limit.
 	const footerHeight = nextStep ? 18 : 0;
-	let height = 47 + pad + footerHeight;
+	let height = 47 + pad + footerHeight + bannerHeight;
 	for (const [i, detail] of rows.entries()) {
 		if (height + detail.size + 6 > MAXH) {
 			rows.length = i;
@@ -109,10 +121,20 @@ export function renderOverlayCard(step,nextStep,doneCount,total,opts={}) {
 	ctx.fillStyle=main;ctx.fillText(doneCount+" / "+total,250,22,60);
 	ctx.fillStyle=muted;ctx.fillRect(250,27,57,2);
 	ctx.fillStyle=cyan;ctx.fillRect(250,27,57*Math.min(1,Math.max(0,doneCount/(total||1))),2);
-	const state=tel.state==="paused" || !tel.running?"PAUSED":tel.matchedOptionIdx>=0?"MATCHED ["+(tel.matchedOptionIdx+1)+"]":tel.auto?"AUTO • WATCHING":"WATCHING";
-	panel(316,6,120,23,7);ctx.strokeStyle=tel.running?cyan:gold;ctx.stroke();
+	const paused=tel.state==="paused" || !tel.running;
+	const vision=!paused && !!tel.visionActive;
+	const state=paused?"PAUSED":vision?"AUTO+VISION":tel.matchedOptionIdx>=0?"MATCHED ["+(tel.matchedOptionIdx+1)+"]":tel.auto?"AUTO • WATCHING":"WATCHING";
+	panel(316,6,120,23,7);ctx.strokeStyle=vision?cyanLight:tel.running?cyan:gold;ctx.stroke();
 	ctx.fillStyle=ctx.strokeStyle;ctx.font="700 11px 'Segoe UI', sans-serif";ctx.fillText(state,324,22,104);
 	let y=40;
+	if(pressLabel) {
+		// Gold bar with dark text: luminance contrast, not hue, carries the callout.
+		panel(pad,35,width-2*pad,25,5);ctx.fillStyle=gold;ctx.fillRect(pad,35,width-2*pad,25);
+		ctx.lineWidth=2;ctx.strokeStyle=cyanLight;ctx.stroke();ctx.lineWidth=1.5;
+		ctx.fillStyle=base;ctx.font="700 14px 'Segoe UI', sans-serif";
+		ctx.fillText(pressLabel,pad+8,52,width-2*pad-16);
+		y+=bannerHeight;
+	}
 	if(step) {
 		panel(pad,y,badgeWidth,19,5);ctx.strokeStyle=actionColor;ctx.stroke();
 		ctx.fillStyle=actionColor;ctx.fillText(badge,pad+6,y+14);

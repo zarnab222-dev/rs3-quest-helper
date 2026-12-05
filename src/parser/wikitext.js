@@ -350,6 +350,9 @@ export function extractChat(line) {
 		text: text.replace(/\s+/g, " ").trim(),
 		fairyCodes,
 		chat: chat.join(" / ") || null,
+		// Each {{Chat options}} block separately: a line can hold ALTERNATIVE
+		// conversations (Desert Treasure's Eblis), not one longer chain.
+		chatBranches: chat.slice(),
 		maps: maps,
 		items: items,
 		images: images,
@@ -544,10 +547,10 @@ export function parseQuickGuide(wikitext, opts = {}) {
 			var parsedLine = extractChat(b[2]);
 			if (!parsedLine.text && !parsedLine.chat && !parsedLine.images.length) return;
 			if (depth === 1 || !lastStep()) {
-				var step = { text: parsedLine.text, chat: parsedLine.chat, fairyCodes: parsedLine.fairyCodes, maps: parsedLine.maps, images: parsedLine.images, links: parsedLine.links, sub: [] };
+				var step = { text: parsedLine.text, chat: parsedLine.chat, chatBranches: parsedLine.chatBranches, fairyCodes: parsedLine.fairyCodes, maps: parsedLine.maps, images: parsedLine.images, links: parsedLine.links, sub: [] };
 				startStep(step);
 			} else {
-				lastStep().sub.push({ text: parsedLine.text, chat: parsedLine.chat, fairyCodes: parsedLine.fairyCodes, maps: parsedLine.maps, links: parsedLine.links });
+				lastStep().sub.push({ text: parsedLine.text, chat: parsedLine.chat, chatBranches: parsedLine.chatBranches, fairyCodes: parsedLine.fairyCodes, maps: parsedLine.maps, links: parsedLine.links });
 				if (parsedLine.images.length) {
 					lastStep().images = (lastStep().images || []).concat(parsedLine.images);
 				}
@@ -754,6 +757,7 @@ export function parsePathwayGuide(wikitext) {
 			current.steps.push({
 				text: act.text,
 				chat: act.chat || null,
+				chatBranches: act.chatBranches,
 				maps: act.maps.concat(note.maps),
 				images: act.images.concat(note.images),
 				links: act.links.concat(note.links),
@@ -847,7 +851,8 @@ export function enrichStep(step) {
 	const action = chatSteps.length ? actions[0] : viaTransport ? actions[3] : direct || actions.find(([, ,pattern]) => pattern.test(actionText));
 	const triggers = stepTriggers(step);
 	const [actionType, actionLabel] = action || (triggers.getItems.length ? actions[4] : ["generic","STEP"]);
-	const result = {...step, chatSteps, npcNames:[...npcNames], fairyCodes:[...fairyCodes], teleports:[...new Map([...teleports].map(name => [name.toLowerCase(),name])).values()], combatWarning,
+	const chatBranches = step.chatBranches && step.chatBranches.length ? step.chatBranches.slice() : (step.chat ? [step.chat] : []);
+	const result = {...step, chatBranches, chatSteps, npcNames:[...npcNames], fairyCodes:[...fairyCodes], teleports:[...new Map([...teleports].map(name => [name.toLowerCase(),name])).values()], combatWarning,
 		combatLabel: combatWarning ? "Combat" : "", actionType, actionLabel, triggers,
 		shortHeadline:text.length > 90 ? text.slice(0,89).replace(/\s+\S*$/, "")+"…" : text};
 	if (step.sub) result.sub = step.sub.map(enrichStep);
