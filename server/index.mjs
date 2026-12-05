@@ -13,6 +13,7 @@ const moduleFile = import.meta.url.startsWith('file:') ? fileURLToPath(import.me
 const root = moduleFile ? path.resolve(path.dirname(moduleFile), '..') : process.cwd();
 const week = 7 * 86400000;
 const wikiHeaders = { 'User-Agent': 'RS3QuestHelperBespoke/2.0 (local personal Alt1 companion)' };
+const wikiSyncHeaders = { 'User-Agent': 'RS3QuestHelperBespoke/2.2', Accept: 'application/json' };
 const wikiParams = 'action list cmtitle cmtype cmlimit cmcontinue page titles prop format redirects rvprop rvslots meta exintro explaintext pithumbsize piprop section'.split(' ');
 const actions = new Set('next back toggle_overlay toggle_assist toggle_auto toggle_map speak_step scan_backpack heartbeat'.split(' '));
 const types = {
@@ -411,7 +412,7 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
         try {
           const result = await cached('wikisync', rsn.toLowerCase(), 20000, force, async () => {
             const url = 'https://sync.runescape.wiki/runescape/player/' + encodeURIComponent(rsn) + '/STANDARD';
-            const data = await (await upstream(url, { headers: wikiHeaders })).json();
+            const data = await (await upstream(url, { headers: wikiSyncHeaders })).json();
             if (!record(data) || !record(data.quests)) throw problem(502, 'unexpected wikisync payload');
             const inProgress = [];
             const completed = [];
