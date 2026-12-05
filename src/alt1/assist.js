@@ -815,26 +815,24 @@ export function createAssistEngine(deps = {}) {
 		screenIndexNoOptions();
 		if (optScreen.key !== null && before !== null && optScreen.sig === null) advancePendingHits();
 	}
+	let assistOverlayDrawn = false, lastBoxSig = "", lastBoxAt = 0;
 	function clearAssistOverlay() {
-		if (!inAlt1() || !alt1.permissionOverlay) return;
+		if (!assistOverlayDrawn || !inAlt1() || !alt1.permissionOverlay) return;
+		assistOverlayDrawn = false;
+		lastBoxSig = "";
+		lastBoxAt = 0;
 		try {
 			alt1.overLaySetGroup("rs3qh-assist");
+			alt1.overLayFreezeGroup?.("rs3qh-assist");
 			alt1.overLayClearGroup("rs3qh-assist");
 			alt1.overLayRefreshGroup("rs3qh-assist");
 		} catch (e) { /* ignore */ }
 	}
 	function drawOptionBoxes(matches, dialogPos, img, options) {
 		try {
-			alt1.overLaySetGroup("rs3qh-assist");
-			alt1.overLayFreezeGroup("rs3qh-assist");
-			alt1.overLayClearGroup("rs3qh-assist");
-			// Short-lived boxes: if the dialogue changes and the next tick
-			// doesn't reconfirm them, they expire on their own instead of
-			// lingering over whatever replaced the options.
-			var ttl = ASSIST_INTERVAL_MS + 250;
+			var ttl = 900;
+			var resolved = [];
 			matches.forEach(function (o) {
-				// Best case: measure the actual button from the capture so
-				// the highlight hugs it exactly.
 				var box = null;
 				if (img && dialogPos && dialogPos.width) {
 					try {
@@ -844,10 +842,6 @@ export function createAssistEngine(deps = {}) {
 					} catch (e3) { /* capture crop failed — fall through */ }
 				}
 				if (!box) {
-					// Fallback: size the box from the OCR'd text length
-					// (~8px/char mono font) plus room for the number and
-					// arrows. RS3 centres option buttons in the dialogue;
-					// legacy mode left-aligns them.
 					var textw = ((o.text || "").length * 8) + 120;
 					var x, w;
 					if (dialogPos && dialogPos.width && !dialogPos.legacy) {
@@ -862,8 +856,19 @@ export function createAssistEngine(deps = {}) {
 					}
 					box = { x: x, y: o.y - 10, w: w, h: 26 };
 				}
-				const optionIndex = options.indexOf(o);
-				highlightShapes(box.x, box.y, box.w, box.h, optionIndex).forEach(function (s) {
+				resolved.push({ box: box, optionIndex: options.indexOf(o) });
+			});
+			var sig = resolved.map(function (r) {
+				return r.box.x + "," + r.box.y + "," + r.box.w + "," + r.box.h + ":" + r.optionIndex;
+			}).join("|");
+			var now = Date.now();
+			// Skip redundant 5Hz clear+redraw when the exact same box is already live.
+			if (assistOverlayDrawn && sig === lastBoxSig && now - lastBoxAt < 450) return;
+			alt1.overLaySetGroup("rs3qh-assist");
+			alt1.overLayFreezeGroup?.("rs3qh-assist");
+			alt1.overLayClearGroup("rs3qh-assist");
+			resolved.forEach(function (r) {
+				highlightShapes(r.box.x, r.box.y, r.box.w, r.box.h, r.optionIndex).forEach(function (s) {
 					if (s.kind === "keycap") {
 						alt1.overLayTextEx?.(s.text,s.color,15,s.x,s.y,ttl,"",false,true);
 					} else if (s.kind === "rect") {
@@ -874,6 +879,9 @@ export function createAssistEngine(deps = {}) {
 				});
 			});
 			alt1.overLayRefreshGroup("rs3qh-assist");
+			assistOverlayDrawn = true;
+			lastBoxSig = sig;
+			lastBoxAt = now;
 		} catch (e) { /* overlay unavailable */ }
 	}
 	function syncStep(step) {

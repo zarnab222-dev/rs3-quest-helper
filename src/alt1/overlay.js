@@ -145,20 +145,32 @@ export function renderOverlayCard(step,nextStep,doneCount,total,opts={}) {
 
 export function createOverlayController(deps={}) {
 	const alt1=deps.alt1 || globalThis.alt1,lib=deps.A1lib || globalThis.A1lib;
-	let timer=null, cardBottom=0, lastChainIndex=-1, lastStepKey, lastGuide;
+	const REFRESH_MS = 8000, TTL_MS = 12000;
+	let timer=null, cardBottom=0, lastChainIndex=-1, lastStepKey, lastGuide, groupVisible=false;
 	function clearGroup(id) {
 		if(!alt1?.permissionOverlay) return;
-		alt1.overLaySetGroup(id);alt1.overLayClearGroup(id);alt1.overLayRefreshGroup(id);
+		alt1.overLaySetGroup(id);
+		alt1.overLayFreezeGroup?.(id);
+		alt1.overLayClearGroup(id);
+		alt1.overLayRefreshGroup(id);
 	}
-	function clear(){cardBottom=0; lastChainIndex=-1; clearGroup("rs3qh");}
+	function clear(){
+		cardBottom=0; lastChainIndex=-1;
+		if (!groupVisible) return;
+		groupVisible=false;
+		clearGroup("rs3qh");
+	}
 	function flash(msg,tone="ok") {
 		if(!alt1?.permissionOverlay) return;
-		alt1.overLaySetGroup("rs3qh-flash");alt1.overLayClearGroup("rs3qh-flash");
+		alt1.overLaySetGroup("rs3qh-flash");
+		alt1.overLayFreezeGroup?.("rs3qh-flash");
+		alt1.overLayClearGroup("rs3qh-flash");
 		const color=tone==="ok"?(ALT1_COLORS.flashOk??mixColor(56,189,248)):(ALT1_COLORS.flashWarn??mixColor(245,184,65));
 		const prefs = deps.getPrefs?.() || deps.prefs || {};
 		const y = (prefs.overlayPos || "tc") === "tc"
 			? Math.max(cardBottom + 24, Math.min(Math.round(alt1.rsHeight * 0.35), 260)) : 70;
-		alt1.overLayTextEx(msg,color,18,Math.round(alt1.rsWidth/2),y,1100,"",true,true);alt1.overLayRefreshGroup("rs3qh-flash");
+		alt1.overLayTextEx(msg,color,18,Math.round(alt1.rsWidth/2),y,1100,"",true,true);
+		alt1.overLayRefreshGroup("rs3qh-flash");
 	}
 	function paint(){
 		const guide=deps.getGuide?.() || deps.guide;
@@ -181,16 +193,25 @@ export function createOverlayController(deps={}) {
 			if(!alt1?.permissionOverlay) return card;
 			const {x,y}=overlayCardPos(card.width,card.height,prefs,alt1);
 			cardBottom=y+card.height;
-			alt1.overLaySetGroup("rs3qh");alt1.overLayClearGroup("rs3qh");
-			alt1.overLayImage(x,y,lib.encodeImageString(card),card.width,2200);alt1.overLayRefreshGroup("rs3qh");
+			// Encode before freezing/clearing so the swap is atomic and flicker-free.
+			const encoded = lib.encodeImageString(card);
+			alt1.overLaySetGroup("rs3qh");
+			alt1.overLayFreezeGroup?.("rs3qh");
+			alt1.overLayClearGroup("rs3qh");
+			alt1.overLayImage(x,y,encoded,card.width,TTL_MS);
+			alt1.overLayRefreshGroup("rs3qh");
+			groupVisible=true;
 			return card;
 		} catch(err) {
 			if(!alt1?.permissionOverlay) throw err;
-			alt1.overLaySetGroup("rs3qh");alt1.overLayClearGroup("rs3qh");
-			alt1.overLayTextEx(step?.shortHeadline || step?.text || "Quest complete!",mixColor(245,184,65),16,alt1.rsWidth/2,40,2200,"",true,true);
+			alt1.overLaySetGroup("rs3qh");
+			alt1.overLayFreezeGroup?.("rs3qh");
+			alt1.overLayClearGroup("rs3qh");
+			alt1.overLayTextEx(step?.shortHeadline || step?.text || "Quest complete!",mixColor(245,184,65),16,alt1.rsWidth/2,40,TTL_MS,"",true,true);
 			alt1.overLayRefreshGroup("rs3qh");
+			groupVisible=true;
 		}
 	}
 	return {paint,clear,flash,overlayCardPos:(w,h,prefs)=>overlayCardPos(w,h,prefs,alt1),isRunning:()=>timer!==null,
-		start(){if(timer===null){timer=setInterval(paint,1000);paint();}},stop(){clearInterval(timer);timer=null;clear();clearGroup("rs3qh-flash");}};
+		start(){if(timer===null){timer=setInterval(paint,REFRESH_MS);paint();}},stop(){clearInterval(timer);timer=null;clear();clearGroup("rs3qh-flash");}};
 }
