@@ -4,3 +4,7 @@ FEEDBACK.md
 DROP-ALERT-PLAN.md
 HANDOVER.md
 REDDIT-*.md
+node_modules/
+dist/
+/data/
+*.log
