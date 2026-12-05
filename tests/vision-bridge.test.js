@@ -369,10 +369,10 @@ describe('api bridge methods', () => {
 });
 
 describe('vision prefs', () => {
-  it('default on and clamp the poll interval', () => {
+  it('default off for passive vision (watchdog on) and clamp the poll interval', () => {
     localStorage.clear();
     const store = createStore(null);
-    expect(store.getPrefs()).toMatchObject({ visionBridge: true, visionIntervalMs: 2500, lookaheadAutoSkip: true, visionStrictMode: false, overlayOn: true });
+    expect(store.getPrefs()).toMatchObject({ visionBridge: false, watchdogBridge: true, visionIntervalMs: 2500, lookaheadAutoSkip: true, visionStrictMode: false, overlayOn: true });
     store.updatePrefs({ visionIntervalMs: 100 });
     expect(store.getPrefs().visionIntervalMs).toBe(1500);
     store.updatePrefs({ visionIntervalMs: 99999 });

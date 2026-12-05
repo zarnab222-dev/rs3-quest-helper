@@ -86,6 +86,8 @@ import { runDiagnostics, saveCapture } from './alt1/diagnostics.js';
 import { computeStepNavigation } from './alt1/directionHelper.js';
 import { createQuestEventWatcher, detectQuestEventFromLine } from './alt1/autoQuestDetect.js';
 import { matchJournalObjective } from './alt1/progressEngine.js';
+import { createWatchdogBridge } from './alt1/watchdogBridge.js';
+import { compileWatchdogEnvelope } from './watchdog/compiler.js';
 import { createVisionBridge } from './bridge/visionBridge.js';
 import { createHomeView } from './ui/homeView.js';
 import { createGuideView } from './ui/guideView.js';
@@ -152,6 +154,8 @@ export async function bootApp(options = {}) {
   let lastAutoDecision = null;
   let visionOption = null;
   let bridgeStatus = null;
+  let watchdogStatus = null;
+  let wikiSyncTimer = null;
   let lastSpokenKey = null;
   let openQuestToken = 0;
   let scanGen = 0;
@@ -586,7 +590,9 @@ export async function bootApp(options = {}) {
       guideView.hideItemPopup();
       overlay.stop();
       assist.stop();
+      watchdogBridge.stop();
       visionBridge.stop();
+      stopWikiSyncPoll();
       visionOption = null;
       lastAutoDecision = null;
     }
@@ -597,11 +603,20 @@ export async function bootApp(options = {}) {
 
   function mergedBridgeStatus() {
     const st = visionBridge ? visionBridge.getState() : null;
+    const wd = watchdogBridge ? watchdogBridge.getState() : watchdogStatus;
     const sig = assist && typeof assist.getSignals === 'function' ? assist.getSignals() : null;
     const dlog = assist && typeof assist.getDecisionLog === 'function' ? assist.getDecisionLog() : [];
     const base = st || bridgeStatus || { running: false, busy: false, calls: 0, advances: 0, avgLatencyMs: 0, lastReason: '', lastScreenType: '', recentLog: [] };
+    const wdLog = Array.isArray(wd && wd.recentLog) ? wd.recentLog.map((e) => ({
+      ts: e.at,
+      source: 'watchdog',
+      confidence: 1,
+      reason: e.reason,
+      advanced: !!e.advanced,
+    })) : [];
     const mergedLog = [
       ...(Array.isArray(base.recentLog) ? base.recentLog : []),
+      ...wdLog,
       ...dlog.map((d) => ({
         ts: d.ts,
         source: d.source,
@@ -612,6 +627,7 @@ export async function bootApp(options = {}) {
     ].sort((a, b) => (b.ts || 0) - (a.ts || 0)).slice(0, 12);
     return {
       ...base,
+      watchdog: wd || { running: false, active: false, packets: 0, advances: 0 },
       alt1: sig ? { dialog: !!sig.dialogFound, chat: !!sig.chatFound } : undefined,
       recentLog: mergedLog,
     };
@@ -694,14 +710,32 @@ export async function bootApp(options = {}) {
     }
   }
 
-  function markQuestComplete() {
+  function markQuestComplete(decisionMeta = null) {
     if (!guide) return;
-    const keys = [];
+    const progDone = store.getProgress(guide.title).done || {};
+    const changedKeys = [];
     flatSteps.forEach((s) => {
-      keys.push(stepKey(s));
-      (s.subs || []).forEach((_, k) => keys.push(subKey(s, k)));
+      const sk = stepKey(s);
+      if (!progDone[sk]) changedKeys.push(sk);
+      (s.subs || []).forEach((_, k) => {
+        const subk = subKey(s, k);
+        if (!progDone[subk]) changedKeys.push(subk);
+      });
     });
-    store.setStepsDoneBulk(guide.title, keys, true);
+    if (decisionMeta && changedKeys.length) {
+      lastAutoDecision = {
+        questTitle: guide.title,
+        changedKeys,
+        fromIdx: Math.max(0, currentStepIndex()),
+        toIdx: flatSteps.length,
+        source: decisionMeta.source || 'auto',
+        confidence: typeof decisionMeta.confidence === 'number' ? decisionMeta.confidence : 1,
+        reason: decisionMeta.reason || 'quest completed',
+        skippedCount: 0,
+        ts: Date.now(),
+      };
+    }
+    if (changedKeys.length) store.setStepsDoneBulk(guide.title, changedKeys, true);
     renderActiveView();
     if (overlay.isRunning()) overlay.paint();
     onQuestFinished();
@@ -811,6 +845,149 @@ export async function bootApp(options = {}) {
     },
   });
 
+  function applyExternalAdvance(decision, flashPrefix = '⚡ Auto') {
+    if (activeView !== 'guide' || !guide || guide.tasks || !decision) return;
+    const curIdx = currentStepIndex();
+    if (curIdx < 0) return;
+    let targetIdx = Number(decision.targetIndex);
+    if (!Number.isInteger(targetIdx)) return;
+    // Validate large jumps against actual guide steps when journalObjective is provided
+    if (targetIdx > curIdx + 6) {
+      if (decision.journalObjective) {
+        const jMatch = matchJournalObjective(flatSteps, curIdx, decision.journalObjective);
+        if (jMatch && Number.isInteger(jMatch.stepIndex) && jMatch.stepIndex > curIdx) {
+          targetIdx = jMatch.stepIndex;
+        } else if (targetIdx >= flatSteps.length) {
+          return; // refuse unverified out-of-range jump
+        }
+      } else {
+        return;
+      }
+    }
+    if (targetIdx <= curIdx || targetIdx > flatSteps.length) return;
+    const toTick = flatSteps.slice(curIdx, targetIdx).filter((s) => !isStepDone(s));
+    if (!toTick.length) return;
+    const progDone = store.getProgress(guide.title).done || {};
+    const changedKeys = [];
+    toTick.forEach((s) => {
+      const sk = stepKey(s);
+      if (!progDone[sk]) changedKeys.push(sk);
+      (s.subs || []).forEach((_, k) => {
+        const subk = subKey(s, k);
+        if (!progDone[subk]) changedKeys.push(subk);
+      });
+    });
+    if (!changedKeys.length) return;
+    store.setStepsDoneBulk(guide.title, changedKeys, true);
+    const rawAfter = currentStepIndex();
+    lastAutoDecision = {
+      questTitle: guide.title,
+      changedKeys,
+      fromIdx: curIdx,
+      toIdx: rawAfter >= 0 ? rawAfter : flatSteps.length,
+      source: decision.source || 'vision-bridge',
+      confidence: typeof decision.confidence === 'number' ? decision.confidence : 0.85,
+      reason: decision.reason || 'screen state advanced',
+      skippedCount: Math.max(0, toTick.length - 1),
+      ts: Date.now(),
+    };
+    visionOption = null;
+    renderActiveView();
+    if (overlay.isRunning()) overlay.paint();
+    overlay.flash(flashPrefix + ': ' + String(lastAutoDecision.reason).slice(0, 44), 'ok');
+    if (allStepsDone()) onQuestFinished();
+    else speakCurrentStep(false);
+  }
+
+  const watchdogBridge = createWatchdogBridge({
+    getGuide: () => (guide && !guide.tasks ? guide : null),
+    getFlatSteps: () => flatSteps,
+    getCurrentIndex: currentStepIndex,
+    isDone: isStepDone,
+    getPrefs: () => store.getPrefs(),
+    onAdvance(decision) {
+      if (!store.getPrefs().autoOn) return;
+      applyExternalAdvance(decision, '⚡ Watchdog');
+    },
+    onQuestComplete(reason) {
+      if (activeView !== 'guide' || !guide || guide.tasks || !store.getPrefs().autoOn) return;
+      markQuestComplete({
+        source: 'watchdog',
+        confidence: 1,
+        reason: reason || 'Watchdog detected quest completion',
+      });
+    },
+    onStatusChange(st) {
+      watchdogStatus = st;
+      pushBridgeUiUpdate();
+    },
+  });
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try { await navigator.clipboard.writeText(text); return true; } catch { /* fallback below */ }
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch { return false; }
+  }
+
+  async function copyWatchdogPack() {
+    if (activeView !== 'guide' || !guide || guide.tasks || !flatSteps.length) return false;
+    const WATCHDOG_MAX_BYTES = 9999;
+    const compiled = compileWatchdogEnvelope(guide.name || guide.title, flatSteps);
+    if (!compiled.triggers.length) {
+      guideStatus = 'no Watchdog triggers found for this guide.';
+      renderActiveView();
+      return false;
+    }
+    let token = JSON.stringify(compiled.envelope);
+    let byteLen = new TextEncoder().encode(token).length;
+    let format = 'json';
+    let emittedCount = compiled.counts.total;
+    if (api.isCompanionAvailable()) {
+      const packed = await api.packWatchdog(compiled.envelope);
+      if (packed && packed.ok && packed.token) {
+        token = packed.token;
+        byteLen = new TextEncoder().encode(token).length;
+        format = packed.format || 'wd1';
+        if (typeof packed.emittedCount === 'number') emittedCount = packed.emittedCount;
+      } else {
+        guideStatus = 'companion failed to compress Watchdog pack: ' + ((packed && packed.error) || 'unknown error');
+        overlay.flash('Watchdog pack error', 'warn');
+        renderActiveView();
+        return false;
+      }
+    }
+    if (byteLen > WATCHDOG_MAX_BYTES) {
+      guideStatus = `Watchdog pack is ${(byteLen / 1024).toFixed(1)} KB uncompressed (limit 9.9 KB) — start the localhost companion for WD1 compression.`;
+      overlay.flash('Companion needed for WD1 pack', 'warn');
+      renderActiveView();
+      return false;
+    }
+    const copied = await copyTextToClipboard(token);
+    const kb = (byteLen / 1024).toFixed(1);
+    const summary = `${emittedCount} triggers · ${kb} KB ${format.toUpperCase()}`;
+    guideStatus = copied
+      ? `Watchdog pack copied (${summary}) — in RS3: Watchdog → Import → Ctrl+V.`
+      : `Watchdog pack built (${summary}), but clipboard copy failed.`;
+    const prefs = store.getPrefs();
+    if (copied && inAlt1() && prefs.autoOn && prefs.watchdogBridge !== false && !watchdogBridge.isRunning()) {
+      watchdogBridge.start();
+    }
+    overlay.flash(copied ? `⚡ Watchdog pack copied (${emittedCount})` : 'Watchdog copy failed', copied ? 'ok' : 'warn');
+    renderActiveView();
+    return copied;
+  }
+
   const visionBridge = createVisionBridge({
     api,
     getGuide: () => (guide && !guide.tasks ? guide : null),
@@ -821,70 +998,15 @@ export async function bootApp(options = {}) {
     getAlt1Signals: () => (assist && typeof assist.getSignals === 'function' ? assist.getSignals() : {}),
     captureFrame: () => (assist && typeof assist.captureLastFrame === 'function' ? assist.captureLastFrame() : null),
     onAdvance(decision) {
-      if (activeView !== 'guide' || !guide || guide.tasks || !decision) return;
-      const curIdx = currentStepIndex();
-      if (curIdx < 0) return;
-      let targetIdx = Number(decision.targetIndex);
-      if (!Number.isInteger(targetIdx)) return;
-      // Validate large jumps against actual guide steps when journalObjective is provided
-      if (targetIdx > curIdx + 5) {
-        if (decision.journalObjective) {
-          const jMatch = matchJournalObjective(flatSteps, curIdx, decision.journalObjective);
-          if (jMatch && Number.isInteger(jMatch.stepIndex) && jMatch.stepIndex > curIdx) {
-            targetIdx = jMatch.stepIndex;
-          } else if (targetIdx >= flatSteps.length) {
-            return; // refuse unverified out-of-range jump
-          }
-        } else {
-          return;
-        }
-      }
-      if (targetIdx <= curIdx || targetIdx > flatSteps.length) return;
-      const toTick = flatSteps.slice(curIdx, targetIdx).filter((s) => !isStepDone(s));
-      if (!toTick.length) return;
-      const progDone = store.getProgress(guide.title).done || {};
-      const changedKeys = [];
-      toTick.forEach((s) => {
-        const sk = stepKey(s);
-        if (!progDone[sk]) changedKeys.push(sk);
-        (s.subs || []).forEach((_, k) => {
-          const subk = subKey(s, k);
-          if (!progDone[subk]) changedKeys.push(subk);
-        });
-      });
-      if (!changedKeys.length) return;
-      store.setStepsDoneBulk(guide.title, changedKeys, true);
-      const rawAfter = currentStepIndex();
-      lastAutoDecision = {
-        questTitle: guide.title,
-        changedKeys,
-        fromIdx: curIdx,
-        toIdx: rawAfter >= 0 ? rawAfter : flatSteps.length,
-        source: decision.source || 'vision-bridge',
-        confidence: typeof decision.confidence === 'number' ? decision.confidence : 0.85,
-        reason: decision.reason || 'screen state advanced',
-        skippedCount: Math.max(0, toTick.length - 1),
-        ts: Date.now(),
-      };
-      visionOption = null;
-      renderActiveView();
-      if (overlay.isRunning()) overlay.paint();
-      overlay.flash('⚡ Vision: ' + String(lastAutoDecision.reason).slice(0, 44), 'ok');
-      if (allStepsDone()) onQuestFinished();
-      else speakCurrentStep(false);
+      applyExternalAdvance(decision, '⚡ Vision');
     },
     onQuestComplete(reason) {
       if (activeView !== 'guide' || !guide || guide.tasks) return;
-      lastAutoDecision = {
-        fromIdx: Math.max(0, currentStepIndex()),
-        toIdx: flatSteps.length,
+      markQuestComplete({
         source: 'vision-bridge',
         confidence: 0.95,
         reason: reason || 'quest completion banner detected',
-        skippedCount: 0,
-        ts: Date.now(),
-      };
-      markQuestComplete();
+      });
     },
     onVisionOption(opt) {
       const prevKey = visionOption ? `${visionOption.index}|${visionOption.text}` : '';
@@ -950,6 +1072,7 @@ export async function bootApp(options = {}) {
     }
     lastAutoDecision = null;
     visionOption = null;
+    // Do NOT clear watchdogBridge's dedupe map here: the 4s marker may still be visible on screen.
     visionBridge.reset(guide.name || guide.title);
     renderActiveView();
     if (overlay.isRunning()) overlay.paint();
@@ -1029,6 +1152,8 @@ export async function bootApp(options = {}) {
       if (!toggleAssist(true)) return false;
     }
     assist.setAuto(next);
+    if (next && inAlt1() && !guide.tasks) watchdogBridge.start();
+    else watchdogBridge.stop();
     store.updatePrefs({ autoOn: next });
     renderActiveView();
     return next;
@@ -1119,6 +1244,66 @@ export async function bootApp(options = {}) {
     }
   }
 
+  function applyWikiSyncData(ws, allowAutoComplete = false, requestedRsn = null) {
+    if (!ws || !ws.ok || !ws.quests) return false;
+    // Drop stale in-flight responses if the user switched characters.
+    const activeRsn = String(store.getPrefs().rsn || '').trim().toLowerCase();
+    if (requestedRsn && activeRsn && activeRsn !== String(requestedRsn).trim().toLowerCase()) {
+      return false;
+    }
+    let changed = false;
+    let activeCompletedInPayload = false;
+    const activeNk = guide && !guide.tasks ? normName(guide.name || guideDisplayName(guide.title)) : null;
+    if (!rmStatuses) rmStatuses = Object.create(null);
+    for (const [qName, state] of Object.entries(ws.quests)) {
+      const nk = normName(qName);
+      if (!nk) continue;
+      const mapped = state === 2 ? 'COMPLETED' : state === 1 ? 'STARTED' : 'NOT_STARTED';
+      if (activeNk && nk === activeNk && state === 2) activeCompletedInPayload = true;
+      if (rmStatuses[nk] !== mapped) {
+        rmStatuses[nk] = mapped;
+        changed = true;
+      }
+    }
+    if (ws.levels && typeof ws.levels === 'object') {
+      if (!rmLevels) rmLevels = Object.create(null);
+      for (const [skill, lvl] of Object.entries(ws.levels)) {
+        const n = Number(lvl);
+        if (Number.isFinite(n) && n > 0) rmLevels[skill.toLowerCase()] = n;
+      }
+    }
+    if (allowAutoComplete && activeCompletedInPayload && activeView === 'guide' && guide && !guide.tasks && !allStepsDone()) {
+      markQuestComplete({
+        source: 'wikisync',
+        confidence: 1,
+        reason: `WikiSync confirmed ${guide.name || guide.title} completed`,
+      });
+      return true;
+    }
+    return changed;
+  }
+
+  function stopWikiSyncPoll() {
+    if (wikiSyncTimer) {
+      clearInterval(wikiSyncTimer);
+      wikiSyncTimer = null;
+    }
+  }
+
+  function startWikiSyncPoll() {
+    stopWikiSyncPoll();
+    const rsn = String(store.getPrefs().rsn || '').trim();
+    if (!rsn) return;
+    wikiSyncTimer = setInterval(() => {
+      if (activeView !== 'guide' || !guide || guide.tasks) return;
+      const name = String(store.getPrefs().rsn || '').trim();
+      if (!name) return;
+      api.syncWikiSync(name, { force: false }).then((ws) => {
+        if (applyWikiSyncData(ws, true, name) && activeView === 'guide') renderActiveView();
+      }).catch(() => {});
+    }, 30000);
+  }
+
   // --- Data loaders ---
 
   async function syncRuneMetrics(rsn, force = false) {
@@ -1135,12 +1320,17 @@ export async function bootApp(options = {}) {
         rmLevels = cached.levels || null;
         syncState = { state: 'ok', message: `synced ${name} (cached)` };
         renderActiveView();
+        // Refresh live WikiSync quietly on top of cached RuneMetrics so in-progress/completed stay fresh.
+        api.syncWikiSync(name, { force: false }).then((ws) => {
+          if (applyWikiSyncData(ws, false, name)) renderActiveView();
+        }).catch(() => {});
         return;
       }
     }
 
     syncState = { state: 'syncing', message: `syncing ${name}…` };
     renderActiveView();
+    const wsPromise = api.syncWikiSync(name, { force }).catch(() => null);
     try {
       const res = await api.syncRuneMetrics(name, { force });
       if (!res || !res.ok) {
@@ -1159,6 +1349,8 @@ export async function bootApp(options = {}) {
       rmEligible = parsedQuests.eligible;
       rmQuestPoints = parsedQuests.questPoints;
       rmLevels = levels;
+      const ws = await wsPromise;
+      applyWikiSyncData(ws, false, name);
       store.setCache('runemetrics', name.toLowerCase(), {
         statuses: rmStatuses,
         eligible: rmEligible,
@@ -1166,12 +1358,22 @@ export async function bootApp(options = {}) {
         levels: rmLevels,
       });
       const doneCount = Object.values(rmStatuses).filter((s) => s === 'COMPLETED').length;
-      syncState = { state: 'ok', message: `${name} · ${doneCount} quests · ${rmQuestPoints || 0} qp` };
+      const wsTag = ws && ws.ok ? ' · wikisync live' : '';
+      syncState = { state: 'ok', message: `${name} · ${doneCount} quests · ${rmQuestPoints || 0} qp${wsTag}` };
       homeView.showManualRmImport(false, name);
     } catch (err) {
-      syncState = { state: 'error', message: err && err.message ? err.message : 'sync failed' };
-      if (!api.isCompanionAvailable()) {
-        homeView.showManualRmImport(true, name);
+      const ws = await wsPromise;
+      if (ws && ws.ok && ws.quests) {
+        applyWikiSyncData(ws, false, name);
+        const doneCount = Object.values(rmStatuses || {}).filter((s) => s === 'COMPLETED').length;
+        const activeCount = Array.isArray(ws.inProgress) ? ws.inProgress.length : 0;
+        syncState = { state: 'ok', message: `${name} · wikisync live (${doneCount} done · ${activeCount} in progress)` };
+        homeView.showManualRmImport(false, name);
+      } else {
+        syncState = { state: 'error', message: err && err.message ? err.message : 'sync failed' };
+        if (!api.isCompanionAvailable()) {
+          homeView.showManualRmImport(true, name);
+        }
       }
     }
     renderActiveView();
@@ -1302,6 +1504,9 @@ export async function bootApp(options = {}) {
     lastAutoDecision = null;
     visionOption = null;
     lastSpokenKey = null;
+    watchdogBridge.stop();
+    watchdogBridge.reset();
+    stopWikiSyncPoll();
     visionBridge.stop();
     visionBridge.reset(guideDisplayName(title));
     mapPanel.close();
@@ -1383,7 +1588,7 @@ export async function bootApp(options = {}) {
     renderActiveView();
     guideView.scrollToCurrent();
 
-    // Auto-arm leaned-back modes inside Alt1 + Vision Bridge when companion has Gemini key
+    // Auto-arm leaned-back modes inside Alt1 + Watchdog beacon listener + WikiSync poll
     let armed = false;
     if (prefs.autoArm && inAlt1()) {
       if (prefs.overlayOn && globalThis.alt1?.permissionOverlay) { overlay.start(); armed = true; }
@@ -1392,7 +1597,12 @@ export async function bootApp(options = {}) {
         assist.start();
         armed = true;
       }
+      if (prefs.autoOn && prefs.watchdogBridge !== false && !guide.tasks && globalThis.alt1?.permissionPixel) {
+        watchdogBridge.start();
+        armed = true;
+      }
     }
+    if (!guide.tasks) startWikiSyncPoll();
     if (prefs.autoArm && prefs.visionBridge && companionHealth && companionHealth.visionAvailable && !guide.tasks) {
       visionBridge.start();
       armed = true;
@@ -1454,7 +1664,15 @@ export async function bootApp(options = {}) {
       applyAppearance(store.getPrefs());
       if ('overlayOn' in patch && activeView === 'guide') toggleOverlay(patch.overlayOn);
       if ('assistOn' in patch && activeView === 'guide') toggleAssist(patch.assistOn);
-      if ('autoOn' in patch) assist.setAuto(!!patch.autoOn);
+      if ('autoOn' in patch || 'watchdogBridge' in patch) {
+        const pNow = store.getPrefs();
+        assist.setAuto(!!pNow.autoOn);
+        if (activeView === 'guide' && guide && !guide.tasks && inAlt1() && globalThis.alt1?.permissionPixel && pNow.autoOn && pNow.watchdogBridge !== false) {
+          watchdogBridge.start();
+        } else {
+          watchdogBridge.stop();
+        }
+      }
       if ('visionBridge' in patch && activeView === 'guide' && guide && !guide.tasks) {
         toggleVision(patch.visionBridge);
       }
@@ -1653,6 +1871,7 @@ export async function bootApp(options = {}) {
     onToggleAssist: () => toggleAssist(),
     onToggleAuto: () => toggleAuto(),
     onToggleVision: () => toggleVision(),
+    onCopyWatchdogPack: () => copyWatchdogPack(),
     onScanVisionNow: () => {
       if (activeView === 'guide' && guide && !guide.tasks) {
         visionBridge.triggerNow(true);
@@ -1803,6 +2022,8 @@ export async function bootApp(options = {}) {
       if (typeof closeHotkeys === 'function') { closeHotkeys(); closeHotkeys = null; }
       overlay.stop();
       assist.stop();
+      watchdogBridge.stop();
+      stopWikiSyncPoll();
       visionBridge.stop();
       if (typeof homeView.destroy === 'function') homeView.destroy();
       if (typeof guideView.destroy === 'function') guideView.destroy();
@@ -1889,6 +2110,9 @@ export async function bootApp(options = {}) {
     api,
     overlay,
     assist,
+    watchdogBridge,
+    copyWatchdogPack,
+    compileWatchdogEnvelope,
     visionBridge,
     backpack,
     homeView,

@@ -187,5 +187,26 @@ export function createApiClient(baseUrl = '') {
     getBridgeStatus: () => bridgeCall('bridge/status', {}, 4000),
     resetBridge: questName => bridgeCall('bridge/reset', send('POST', { questName: questName || null }), 4000),
     captureWindowFrame: () => bridgeCall('bridge/frame', {}, 6000),
+    packWatchdog: envelope => bridgeCall('watchdog/pack', send('POST', { envelope }), 6000),
+    async syncWikiSync(rsn, opts = {}) {
+      rsn = String(rsn ?? '').trim();
+      if (!rsn) return { ok: false, error: 'enter a RuneScape character name.' };
+      try {
+        if (health) {
+          return await fetchWithTimeout(endpoint('wikisync?') + new URLSearchParams({ rsn, force: opts.force ? '1' : '0' }), {}, 8000);
+        }
+        const url = 'https://sync.runescape.wiki/runescape/player/' + encodeURIComponent(rsn) + '/STANDARD';
+        const data = await fetchWithTimeout(url, {}, 8000);
+        const quests = data?.quests || {};
+        const inProgress = [], completed = [];
+        for (const [name, state] of Object.entries(quests)) {
+          if (state === 1) inProgress.push(name);
+          else if (state === 2) completed.push(name);
+        }
+        return { ok: true, rsn, username: data?.username || rsn, timestamp: data?.timestamp || null, quests, inProgress: inProgress.sort(), completed: completed.sort(), levels: data?.levels || {} };
+      } catch (err) {
+        return { ok: false, rsn, error: err.message };
+      }
+    },
   };
 }

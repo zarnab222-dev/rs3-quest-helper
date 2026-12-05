@@ -11,7 +11,7 @@ export function autoTickBlockedBySubs(step, subDone) {
 
 // What a step says to get, from its own words: "steal a cowbell from a
 // dairy cow" -> ["cowbell"], "pick up the key" -> ["key"].
-const GET_VERBS = /\b(?:steal|get|obtain|buy|collect|take|grab|pick up|mine|loot|gather|craft|make|smith|smelt|cook|brew|fletch|search [^.,;]+? for)\s+(?:an?\s+|the\s+|some\s+|\d+\s+)?([a-z' -]+?)(?=\s+(?:from|in|at|to|for|by|with|off|on|near|via|and|then|using|until|so)\b|[.,;:(]|$)/gi;
+const GET_VERBS = /\b(?:steal|get|obtain|receive|find|buy|collect|take|grab|pick up|mine|loot|gather|craft|make|smith|smelt|cook|brew|fletch|search [^.,;]+? for)\s+(?:an?\s+|the\s+|some\s+|\d+\s+)?([a-z' -]+?)(?=\s+(?:from|in|at|to|for|by|with|off|on|near|via|and|then|using|until|so)\b|[.,;:(]|$)/gi;
 export function stepGetNames(step) {
 	var names = [], m, text = String(step && step.text || "").replace(/\([^)]*\)/g, " ");
 	GET_VERBS.lastIndex = 0;

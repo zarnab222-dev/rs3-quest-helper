@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath, URL } from 'node:url';
+import { deflateRawSync } from 'node:zlib';
 
 const moduleFile = import.meta.url.startsWith('file:') ? fileURLToPath(import.meta.url) : null;
 const root = moduleFile ? path.resolve(path.dirname(moduleFile), '..') : process.cwd();
@@ -213,7 +214,7 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
       res.setHeader('Vary', 'Origin');
       const origin = req.headers.origin;
       if (origin !== undefined) {
-        const allowed = route.startsWith('/api/bridge/')
+        const allowed = (route.startsWith('/api/bridge/') || route.startsWith('/api/watchdog/'))
           ? loopbackOrigin.test(origin)
           : origin === 'null' || (origin.startsWith('http://') && loopbackHost.test(origin.slice(7)));
         if (!allowed) throw problem(403, 'loopback origin required');
@@ -225,8 +226,9 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
       if (route === '/api/health' && method === 'GET') {
         let files = [];
         try { files = await fs.readdir(cache, { recursive: true, withFileTypes: true }); } catch (err) { if (err.code !== 'ENOENT') throw err; }
-        return json(res, { ok: true, pid: process.pid, version: '2.1.0', uptimeSec: Math.floor((Date.now()-started)/1000), companion: true,
-          ttsAvailable: Boolean(process.env.GEMINI_API_KEY), visionAvailable: bridge.isAvailable(), bridgeProtocol: 1, hotkeysConnected: lastHotkeyHeartbeat !== null && Date.now()-lastHotkeyHeartbeat < 60000,
+        return json(res, { ok: true, pid: process.pid, version: '2.2.0', uptimeSec: Math.floor((Date.now()-started)/1000), companion: true,
+          ttsAvailable: Boolean(process.env.GEMINI_API_KEY), visionAvailable: bridge.isAvailable(), watchdogPackAvailable: true, wikiSyncAvailable: true,
+          bridgeProtocol: 1, hotkeysConnected: lastHotkeyHeartbeat !== null && Date.now()-lastHotkeyHeartbeat < 60000,
           lastHotkeyHeartbeat, eventClients: clients.size, cacheEntries: files.filter(f => f.isFile() && f.name.endsWith('.json')).length, dataDir });
       }
       if (route === '/api/state' && ['GET','PUT','PATCH'].includes(method)) {
@@ -343,6 +345,95 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
         return json(res, bridge.reset(input.questName));
       }
       if (route === '/api/bridge/frame' && method === 'GET') return json(res, await bridge.captureFrame());
+      if (route === '/api/watchdog/pack' && method === 'POST') {
+        const input = await body(req, cleanJson, 512 * 1024);
+        const rawEnvelope = record(input?.envelope) ? input.envelope : input;
+        if (!record(rawEnvelope) || !Array.isArray(rawEnvelope.entries)) throw problem(400, 'invalid watchdog envelope');
+        const WATCHDOG_MAX_BYTES = 9999;
+        const MAX_ALERTS = 80;
+        const countAlerts = entries => {
+          let total = 0;
+          for (const e of entries) {
+            if (!record(e)) continue;
+            if (e.kind === 'alert') total++;
+            else if (e.kind === 'group' && Array.isArray(e.children)) total += countAlerts(e.children);
+          }
+          return total;
+        };
+        const initialCount = countAlerts(rawEnvelope.entries);
+        if (initialCount > MAX_ALERTS) throw problem(400, 'watchdog pack exceeds 80-alert ceiling');
+        const encodeWd1 = env => {
+          const jsonText = JSON.stringify(env);
+          const rawBuf = Buffer.from(jsonText, 'utf8');
+          const deflated = deflateRawSync(rawBuf, { level: 9 });
+          const token = 'WD1' + deflated.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+          return { token, rawBytes: rawBuf.length, bytes: Buffer.byteLength(token, 'utf8') };
+        };
+        let envelope = {
+          schemaVersion: Number(rawEnvelope.schemaVersion) || 1,
+          pluginVersion: String(rawEnvelope.pluginVersion || '1.0.0'),
+          entries: rawEnvelope.entries,
+        };
+        let encoded = encodeWd1(envelope);
+        let trimmed = 0;
+        let emittedCount = initialCount;
+        // Binary search trim (<= 7 deflate passes) preserving any completion alert at the end.
+        if (encoded.bytes > WATCHDOG_MAX_BYTES && envelope.entries.length === 1 && Array.isArray(envelope.entries[0]?.children)) {
+          const allChildren = envelope.entries[0].children;
+          const pinned = allChildren.filter(c => record(c) && /^Complete:/i.test(String(c.name || '')));
+          const trimmable = allChildren.filter(c => !(record(c) && /^Complete:/i.test(String(c.name || ''))));
+          const buildWith = k => ({ ...envelope, entries: [{ ...envelope.entries[0], children: [...trimmable.slice(0, k), ...pinned] }] });
+          let lo = 0, hi = trimmable.length, bestEnv = null, bestEnc = null;
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            const candEnv = buildWith(mid);
+            const candEnc = encodeWd1(candEnv);
+            if (candEnc.bytes <= WATCHDOG_MAX_BYTES) {
+              bestEnv = candEnv; bestEnc = candEnc;
+              lo = mid + 1;
+            } else {
+              hi = mid - 1;
+            }
+          }
+          if (bestEnv && bestEnc) {
+            envelope = bestEnv;
+            encoded = bestEnc;
+            emittedCount = countAlerts(envelope.entries);
+            trimmed = Math.max(0, initialCount - emittedCount);
+          }
+        }
+        if (encoded.bytes > WATCHDOG_MAX_BYTES) throw problem(413, 'watchdog pack exceeds 9999-byte paste limit');
+        return json(res, { ok: true, format: 'wd1', maxBytes: WATCHDOG_MAX_BYTES, emittedCount, trimmed, ...encoded });
+      }
+      if (route === '/api/wikisync' && method === 'GET') {
+        const rsn = (query.get('rsn') || '').trim();
+        if (!rsn || rsn.length > 32) throw problem(400, 'invalid rsn');
+        try {
+          const result = await cached('wikisync', rsn.toLowerCase(), 20000, force, async () => {
+            const url = 'https://sync.runescape.wiki/runescape/player/' + encodeURIComponent(rsn) + '/STANDARD';
+            const data = await (await upstream(url, { headers: wikiHeaders })).json();
+            if (!record(data) || !record(data.quests)) throw problem(502, 'unexpected wikisync payload');
+            const inProgress = [];
+            const completed = [];
+            for (const [name, state] of Object.entries(data.quests)) {
+              if (state === 1) inProgress.push(name);
+              else if (state === 2) completed.push(name);
+            }
+            return {
+              username: data.username || rsn,
+              timestamp: data.timestamp || null,
+              quests: data.quests,
+              inProgress: inProgress.sort(),
+              completed: completed.sort(),
+              levels: record(data.levels) ? data.levels : {},
+            };
+          }, () => true);
+          const { value, ...metadata } = result;
+          return json(res, { ok: true, rsn, ...value, ...metadata });
+        } catch (err) {
+          return json(res, { ok: false, rsn, cached: false, quests: null, inProgress: [], completed: [], levels: {}, error: err.message }, 502);
+        }
+      }
       if (route === '/api/cache/clear' && method === 'POST') {
         await fs.rm(cache, { recursive: true, force: true });
         return json(res, { ok: true });

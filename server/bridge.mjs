@@ -201,6 +201,8 @@ export function createVisionBridgeService(options = {}) {
   const stats = { totalCalls: 0, totalAdvances: 0, latencyTotal: 0, latencyCount: 0, lastError: null, lastObservation: null };
   let inFlight = false;
   let lastUpstreamAt = -Infinity;
+  let backoffUntil = 0;
+  let rateLimitStreak = 0;
 
   const questKey = name => name.toLowerCase();
   const isAvailable = () => Boolean(apiKey());
@@ -236,7 +238,20 @@ export function createVisionBridgeService(options = {}) {
         generationConfig: { temperature: 0.1, responseMimeType: 'application/json', responseSchema },
       }),
     });
-    if (!response.ok) throw Error('upstream HTTP ' + response.status);
+    if (!response.ok) {
+      const retryHeader = response.headers && typeof response.headers.get === 'function' ? response.headers.get('retry-after') : null;
+      let retryAfterMs = null;
+      if (retryHeader) {
+        const trimmed = retryHeader.trim();
+        if (/^\d+$/.test(trimmed)) {
+          retryAfterMs = Number(trimmed) * 1000;
+        } else {
+          const parsedDate = Date.parse(trimmed);
+          if (Number.isFinite(parsedDate)) retryAfterMs = Math.max(0, parsedDate - now());
+        }
+      }
+      throw Object.assign(Error('upstream HTTP ' + response.status), { status: response.status, retryAfterMs });
+    }
     const payload = await response.json();
     const text = payload?.candidates?.[0]?.content?.parts?.find(part => typeof part?.text === 'string' && part.thought !== true)?.text;
     if (!text) throw Error('no structured response returned');
@@ -310,7 +325,11 @@ export function createVisionBridgeService(options = {}) {
     if (!key) return { ok: true, mode: 'unavailable', action: 'noop', reason: 'GEMINI_API_KEY not configured' };
     const input = validateObservePayload(payload);
     if (inFlight) return { ok: true, mode: 'busy', action: 'noop', reason: 'vision call already in flight' };
-    const sinceLast = now() - lastUpstreamAt;
+    const tNow = now();
+    if (backoffUntil > tNow) {
+      return { ok: true, mode: 'throttled', action: 'noop', reason: 'vision rate limited (HTTP 429 backoff)', retryAfterMs: Math.ceil(backoffUntil - tNow) };
+    }
+    const sinceLast = tNow - lastUpstreamAt;
     if (!input.force && sinceLast < minIntervalMs) {
       return { ok: true, mode: 'throttled', action: 'noop', reason: 'vision rate limited', retryAfterMs: Math.ceil(minIntervalMs - sinceLast) };
     }
@@ -326,12 +345,24 @@ export function createVisionBridgeService(options = {}) {
       stats.totalCalls++;
       const startedAt = now();
       let result;
-      try { result = await callGemini(input, key); }
+      try {
+        result = await callGemini(input, key);
+        rateLimitStreak = 0;
+        backoffUntil = 0;
+      }
       catch (error) {
         const message = error?.name === 'TimeoutError' ? 'vision upstream timed out' : 'vision upstream failed: ' + str(error?.message, 200);
+        let retryAfterMs = null;
+        if (error?.status === 429) {
+          rateLimitStreak = Math.min(4, rateLimitStreak + 1);
+          const localExpMs = Math.min(120000, 15000 * Math.pow(2, rateLimitStreak - 1));
+          const headerMs = Number(error?.retryAfterMs) > 0 ? Math.min(900000, Math.ceil(Number(error.retryAfterMs))) : 0;
+          retryAfterMs = Math.max(localExpMs, headerMs);
+          backoffUntil = now() + retryAfterMs;
+        }
         stats.lastError = { at: now(), message };
         log({ questName: input.questName, currentIndex: input.currentIndex, action: 'noop', gate: 'error', error: message });
-        return { ok: true, mode: 'error', action: 'noop', reason: message, visionOption: null };
+        return { ok: true, mode: error?.status === 429 ? 'throttled' : 'error', action: 'noop', reason: message, visionOption: null, ...(retryAfterMs ? { retryAfterMs } : {}) };
       }
       const latencyMs = now() - startedAt;
       stats.latencyTotal += latencyMs;

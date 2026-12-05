@@ -281,7 +281,7 @@ export function createVisionBridge(deps = {}) {
         const failed = !res || res.ok === false || res.mode === 'error';
         if (failed) stats.errors++;
         const retryAfter = res && Number(res.retryAfterMs);
-        cooldownUntil = now() + (retryAfter > 0 ? Math.min(60000, retryAfter) : interval() * 2);
+        cooldownUntil = now() + (retryAfter > 0 ? Math.min(900000, retryAfter) : interval() * 2);
         retryPending = true;
         log(failed ? 'error' : 'backoff', (res && (res.error || res.reason || res.mode)) || 'no response');
         finalPhase = res && res.mode === 'offline' ? 'offline' : failed ? 'error' : 'backoff';

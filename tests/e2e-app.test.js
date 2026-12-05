@@ -49,6 +49,9 @@ function fixtureFetch(input) {
     if (page === 'Lumbridge achievements') content = taskHtml;
     if (content !== undefined) return Response.json({ parse: { [prop]: { '*': content } } });
   }
+  if (url.hostname === 'sync.runescape.wiki') {
+    return Response.json({ username: 'Test Miner', timestamp: '2026-12-05T19:00:00Z', quests: {}, levels: {} });
+  }
   unexpected.push(url.href);
   throw Error('unexpected upstream request: ' + url.href);
 }

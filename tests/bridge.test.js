@@ -187,7 +187,7 @@ describe('vision bridge endpoints', () => {
 
   it('reports visionAvailable in health from the configured key', async () => {
     const off = await start({ bridgeApiKey: () => undefined });
-    expect(await (await fetch(off.url + '/api/health')).json()).toMatchObject({ ok: true, visionAvailable: false, version: '2.1.0', bridgeProtocol: 1, companion: true });
+    expect(await (await fetch(off.url + '/api/health')).json()).toMatchObject({ ok: true, visionAvailable: false, version: '2.2.0', bridgeProtocol: 1, watchdogPackAvailable: true, wikiSyncAvailable: true, companion: true });
     const on = await start({ bridgeApiKey: () => 'k' });
     expect(await (await fetch(on.url + '/api/health')).json()).toMatchObject({ ok: true, visionAvailable: true });
     vi.stubEnv('GEMINI_API_KEY', 'env-key');

@@ -4,7 +4,7 @@ const defaults = {
   sort: 'optimal', theme: 'dark', floors: 'us', overlayPos: 'tc', overlayBg: 'solid', overlayScale: 100,
   appScale: 100, autoArm: true, assistOn: true, autoOn: true, overlayOn: true, gatherWatch: true,
   compactMode: false, voiceEnabled: false, voiceRate: 1.1,
-  visionBridge: true, visionIntervalMs: 2500, lookaheadAutoSkip: true, visionStrictMode: false,
+  visionBridge: false, visionIntervalMs: 2500, lookaheadAutoSkip: true, visionStrictMode: false, watchdogBridge: true,
 };
 export const VISION_INTERVAL = Object.freeze({ min: 1500, max: 6000 });
 function clampPrefs(prefs) {

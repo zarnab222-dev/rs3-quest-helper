@@ -172,6 +172,7 @@ const BRIDGE_KEYS = ['bridgeStatus', 'visionOption', 'lastAutoDecision', 'vision
 const SOURCES = {
   dialog: 'dialog', dialogue: 'dialog', 'alt1-dialog': 'dialog', alt1: 'dialog', assist: 'dialog',
   chat: 'chat', chatbox: 'chat', 'alt1-chat': 'chat',
+  watchdog: 'watchdog', wikisync: 'wikisync',
   vision: 'vision', gemini: 'vision', bridge: 'vision', flash: 'vision',
   lookahead: 'skip', skip: 'skip',
   error: 'error',
@@ -784,13 +785,19 @@ export function createGuideView(containerEl, handlers) {
   }
   const sigDialog = signalPill('alt1 dialog');
   const sigChat = signalPill('alt1 chat');
+  const sigWatchdog = signalPill('watchdog');
   const sigVision = signalPill('vision bridge');
+  const watchdogPackBtn = button('btn btn-small bridge-watchdog', '', 'copy compressed Watchdog pack (WD1) for this quest — paste in RS3 Watchdog → Import');
+  watchdogPackBtn.appendChild(h('span', 'bridge-check-glyph', '⚡'));
+  watchdogPackBtn.appendChild(h('span', 'bridge-check-word', 'watchdog pack'));
   const checkNowBtn = button('btn btn-small bridge-check', '', 'run one vision bridge check on the current game frame now');
   checkNowBtn.appendChild(h('span', 'bridge-check-glyph', '↻'));
   checkNowBtn.appendChild(h('span', 'bridge-check-word', 'check now'));
+  signalRow.appendChild(sigWatchdog.el);
   signalRow.appendChild(sigDialog.el);
   signalRow.appendChild(sigChat.el);
   signalRow.appendChild(sigVision.el);
+  signalRow.appendChild(watchdogPackBtn);
   signalRow.appendChild(checkNowBtn);
   const bridgeStats = h('div', 'bridge-stats mono hidden');
   const bridgeLast = h('div', 'bridge-last hidden');
@@ -2248,22 +2255,30 @@ export function createGuideView(containerEl, handlers) {
     const a1 = bs.alt1 || bs.signals || {};
     const dialogOn = a1.dialog !== undefined ? !!a1.dialog : assistLive;
     const chatOn = a1.chat !== undefined ? !!a1.chat : assistLive;
+    const wd = bs.watchdog || {};
+    const wdRunning = !!wd.running;
+    const wdActive = !!wd.active;
     const visionLive = !!bridge.visionOn && bs.running !== false;
+    setSignal(sigWatchdog, wdRunning, wdActive ? '● live' : '✓ armed', '○ off');
     setSignal(sigDialog, dialogOn, '✓', '○');
     setSignal(sigChat, chatOn, '✓', '○');
     setSignal(sigVision, visionLive, '● live', visionUsable() ? '○ off' : '○ no key');
+    sigWatchdog.el.title = wdRunning
+      ? ('listening for Watchdog digital RGB beacons (non-OCR' + (wd.packets ? ' · ' + wd.packets + ' seen' : '') + ')')
+      : 'Watchdog digital beacon receiver is idle (enable auto in Alt1)';
     sigDialog.el.title = dialogOn ? 'alt1 is reading the dialogue box' : 'alt1 dialogue reader is idle (turn on assist)';
     sigChat.el.title = chatOn ? 'alt1 is watching the chatbox' : 'alt1 chatbox watcher is idle (turn on assist)';
     sigVision.el.title = visionLive ? 'the gemini flash vision bridge is reading the screen'
       : visionUsable() ? 'vision bridge is off' : 'vision bridge needs a gemini api key on the companion server';
 
+    watchdogPackBtn.classList.toggle('hidden', typeof on.onCopyWatchdogPack !== 'function');
     const canCheck = typeof on.onScanVisionNow === 'function' && visionUsable();
     checkNowBtn.classList.toggle('hidden', typeof on.onScanVisionNow !== 'function');
     checkNowBtn.disabled = !canCheck || scanPending || !!bs.busy;
     checkNowBtn.lastChild.textContent = scanPending || bs.busy ? 'checking…' : 'check now';
 
-    inspState.textContent = visionLive ? (bs.busy ? '● reading' : '● vision live') : (dialogOn ? '✓ alt1 only' : '○ idle');
-    inspState.setAttribute('data-state', visionLive ? 'live' : dialogOn ? 'alt1' : 'off');
+    inspState.textContent = wdActive ? '● watchdog live' : visionLive ? (bs.busy ? '● reading' : '● vision live') : (wdRunning ? '✓ watchdog armed' : dialogOn ? '✓ alt1 only' : '○ idle');
+    inspState.setAttribute('data-state', (wdActive || visionLive) ? 'live' : (wdRunning || dialogOn) ? 'alt1' : 'off');
 
     const stats = [];
     if (typeof bs.calls === 'number') stats.push(bs.calls + ' call' + (bs.calls === 1 ? '' : 's'));
@@ -2588,6 +2603,10 @@ export function createGuideView(containerEl, handlers) {
   autoT.el.addEventListener('click', function () { call('onToggleAuto'); });
   visionT.el.addEventListener('click', function () { call('onToggleVision'); });
   inspector.addEventListener('toggle', function () { if (inspector.open && !destroyed) paintInspector(); });
+  watchdogPackBtn.addEventListener('click', function (e) {
+    e.preventDefault();
+    call('onCopyWatchdogPack');
+  });
   checkNowBtn.addEventListener('click', function (e) {
     e.preventDefault();
     if (checkNowBtn.disabled) return;
