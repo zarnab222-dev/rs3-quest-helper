@@ -2383,6 +2383,60 @@ button.route-pill:hover { border-color: var(--cur); box-shadow: 0 0 0 1px var(--
 .goal-form { display: flex; gap: 6px; padding-top: 6px; min-width: 0; }
 .goal-input { flex: 1; min-width: 0; }
 .goal-go { flex-shrink: 0; }
+.goal-suggest {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 3px;
+  background: var(--elev);
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  min-width: 0;
+}
+.goal-suggest-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  min-height: 2rem;
+  padding: 3px 7px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-left: 3px solid transparent;
+  border-radius: 4px;
+  text-align: left;
+  font-size: 0.88rem;
+  color: var(--text);
+  transition: background-color 0.06s ease-out, border-color 0.06s ease-out;
+}
+.goal-suggest-item[data-active="true"],
+.goal-suggest-item:hover {
+  background: var(--done-soft);
+  border-color: var(--done);
+  border-left-color: var(--done);
+}
+.goal-suggest-glyph { flex-shrink: 0; width: 1.1em; text-align: center; font-family: var(--symbols); color: var(--muted); }
+.goal-suggest-item[data-status="ready"] .goal-suggest-glyph { color: var(--done-text); }
+.goal-suggest-item[data-status="started"] .goal-suggest-glyph { color: var(--cur-text); }
+.goal-suggest-item[data-status="locked"] .goal-suggest-glyph { color: var(--bad-text); }
+.goal-suggest-item[data-status="done"] .goal-suggest-glyph { color: var(--done-text); }
+.goal-suggest-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.goal-suggest-item[data-status="done"] .goal-suggest-name { color: var(--muted); }
+.goal-suggest-state {
+  flex-shrink: 0;
+  font-size: 11px; font-size: max(11px, 0.72rem);
+  text-transform: var(--badge-case);
+  color: var(--muted);
+}
+.goal-suggest-empty { padding: 4px 7px; font-size: 0.84rem; color: var(--muted); }
+.fuzzy-hl {
+  background: transparent;
+  color: var(--done-text);
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 .goal-result { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .goal-result:empty { display: none; }
 .goal-status { font-size: 0.88rem; color: var(--muted); }

@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createHomeView } from '../src/ui/homeView.js';
 import { createGuideView } from '../src/ui/guideView.js';
+import { fuzzySearchQuests, fuzzyHighlightRanges } from '../src/quest/fuzzy.js';
 
 const views = [];
 afterEach(() => {
@@ -317,6 +318,57 @@ it('home: goal planner renders unknown skill status as ? check skills', () => {
   expect(row.getAttribute('data-status')).toBe('unknown');
   expect(row.querySelector('.goal-chain-glyph').textContent).toBe('?');
   expect(row.querySelector('.goal-chain-state').textContent).toBe('check skills');
+});
+
+it('home: goal planner and quest search fuzzy-match partials, acronyms, and typos', () => {
+  const corpus = [
+    ...quests,
+    { title: 'The Temple at Senntisten/Quick guide', name: 'The Temple at Senntisten', status: 'locked' },
+    { title: 'Ritual of the Mahjarrat/Quick guide', name: 'Ritual of the Mahjarrat', status: 'locked' },
+    { title: 'While Guthix Sleeps/Quick guide', name: 'While Guthix Sleeps', status: 'locked' },
+    { title: 'Desert Treasure/Quick guide', name: 'Desert Treasure', status: 'done' },
+    { title: 'Recipe for Disaster/Quick guide', name: 'Recipe for Disaster', status: 'started' },
+  ];
+  expect(fuzzySearchQuests(corpus, 'temple at')[0].name).toBe('The Temple at Senntisten');
+  expect(fuzzySearchQuests(corpus, 'sennisten')[0].name).toBe('The Temple at Senntisten');
+  expect(fuzzySearchQuests(corpus, 'tmple at')[0].name).toBe('The Temple at Senntisten');
+  expect(fuzzySearchQuests(corpus, 'rotm')[0].name).toBe('Ritual of the Mahjarrat');
+  expect(fuzzySearchQuests(corpus, 'wgs')[0].name).toBe('While Guthix Sleeps');
+  expect(fuzzySearchQuests(corpus, 'rfd')[0].name).toBe('Recipe for Disaster');
+  expect(fuzzySearchQuests(corpus, 'plauges end')[0].name).toBe("Plague's End");
+  expect(fuzzySearchQuests(corpus, 'zzzzqqq999')).toEqual([]);
+  expect(fuzzyHighlightRanges('The Temple at Senntisten', 'temple at')).toEqual([[4, 13]]);
+
+  const onPlanGoal = vi.fn();
+  const { one, all, view } = mountHome({ onPlanGoal });
+  view.render({ quests: corpus });
+  one('.goal-head').click();
+  const input = one('.goal-input');
+  input.value = 'temple at';
+  input.dispatchEvent(new Event('input'));
+  const items = all('.goal-suggest-item');
+  expect(items.length).toBeGreaterThanOrEqual(1);
+  expect(items[0].querySelector('.goal-suggest-name').textContent).toBe('The Temple at Senntisten');
+  expect(items[0].getAttribute('data-active')).toBe('true');
+  expect(items[0].querySelector('mark.fuzzy-hl').textContent).toBe('Temple at');
+
+  // Pressing Enter immediately plans the top fuzzy match and updates input text
+  input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+  expect(onPlanGoal).toHaveBeenCalledWith('The Temple at Senntisten', 'The Temple at Senntisten/Quick guide');
+  expect(input.value).toBe('The Temple at Senntisten');
+  expect(one('.goal-suggest').classList.contains('hidden')).toBe(true);
+
+  // Clicking a suggestion plans in 1 click without pressing plan
+  input.value = 'rotm';
+  input.dispatchEvent(new Event('input'));
+  one('.goal-suggest-item').dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+  expect(onPlanGoal).toHaveBeenCalledWith('Ritual of the Mahjarrat', 'Ritual of the Mahjarrat/Quick guide');
+
+  // Main quest search bar also fuzzy-matches acronyms and typos
+  const search = one('.search-input');
+  search.value = 'sennisten';
+  search.dispatchEvent(new Event('input'));
+  expect(all('.q-row').map(r => r.querySelector('.q-name').textContent)).toContain('The Temple at Senntisten');
 });
 
 it('guide: patchSteps re-marks rows in place and moves the current step', () => {

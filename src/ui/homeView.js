@@ -75,6 +75,7 @@
  */
 
 import { createQuestSwitchBanner } from './guideView.js';
+import { fuzzyScoreName, fuzzySearchQuests, fuzzyHighlightRanges, prepareQuest } from '../quest/fuzzy.js';
 
 const RM_URL = 'https://apps.runescape.com/runemetrics/quests?user=';
 const TASK_MATCHES_MAX = 8;
@@ -223,6 +224,9 @@ export function createHomeView(containerEl, handlers) {
   let goalPlan = null;
   let goalReq = 0;
   let goalListRef = null;
+  let goalMatches = [];
+  let goalActiveIdx = -1;
+  let goalSuggestOpen = false;
 
   // ---- static skeleton --------------------------------------------------
   clear(containerEl);
@@ -274,18 +278,21 @@ export function createHomeView(containerEl, handlers) {
   goalInput.type = 'text';
   goalInput.autocomplete = 'off';
   goalInput.spellcheck = false;
-  goalInput.placeholder = 'any quest, e.g. Plague\'s End';
+  goalInput.placeholder = 'fuzzy search any quest, e.g. temple at, rotm, plagues…';
   goalInput.setAttribute('aria-label', 'goal quest');
+  goalInput.setAttribute('aria-autocomplete', 'list');
   const goalOptions = h('datalist');
   goalOptions.id = 'goal-quests-' + (++goalListSeq);
-  goalInput.setAttribute('list', goalOptions.id);
   const goalGo = button('btn btn-primary goal-go', 'plan', 'work out the quests and skills still between you and this quest');
   goalForm.appendChild(goalInput);
   goalForm.appendChild(goalGo);
   goalForm.appendChild(goalOptions);
+  const goalSuggest = h('div', 'goal-suggest hidden');
+  goalSuggest.setAttribute('role', 'listbox');
   const goalResult = h('div', 'goal-result');
   goalResult.setAttribute('aria-live', 'polite');
   goalBody.appendChild(goalForm);
+  goalBody.appendChild(goalSuggest);
   goalBody.appendChild(goalResult);
   goalDrawer.appendChild(goalHead);
   goalDrawer.appendChild(goalBody);
@@ -740,7 +747,82 @@ export function createHomeView(containerEl, handlers) {
     for (let i = 0; i < list.length; i++) {
       if (lower(list[i].name) === want || lower(list[i].title) === want) return list[i];
     }
-    return null;
+    const fuzzy = fuzzySearchQuests(list, text, { limit: 1, preferUnfinished: true, statusOf: questStatus });
+    return fuzzy.length ? fuzzy[0].quest : null;
+  }
+
+  function appendHighlighted(parent, text, query) {
+    const str = String(text || '');
+    const ranges = fuzzyHighlightRanges(str, query);
+    if (!ranges.length) {
+      parent.appendChild(document.createTextNode(str));
+      return;
+    }
+    let pos = 0;
+    for (let i = 0; i < ranges.length; i++) {
+      const start = ranges[i][0];
+      const end = ranges[i][1];
+      if (start > pos) parent.appendChild(document.createTextNode(str.slice(pos, start)));
+      parent.appendChild(h('mark', 'fuzzy-hl', str.slice(start, end)));
+      pos = end;
+    }
+    if (pos < str.length) parent.appendChild(document.createTextNode(str.slice(pos)));
+  }
+
+  function closeGoalSuggest() {
+    goalSuggestOpen = false;
+    goalMatches = [];
+    goalActiveIdx = -1;
+    goalSuggest.classList.add('hidden');
+    clear(goalSuggest);
+  }
+
+  function paintGoalSuggest() {
+    clear(goalSuggest);
+    const query = goalInput.value.trim();
+    if (!goalOpen || !goalSuggestOpen || !query) {
+      goalMatches = [];
+      goalActiveIdx = -1;
+      goalSuggest.classList.add('hidden');
+      return;
+    }
+    goalMatches = fuzzySearchQuests(quests(), query, { limit: 6, preferUnfinished: true, statusOf: questStatus });
+    goalSuggest.classList.remove('hidden');
+    if (!goalMatches.length) {
+      goalActiveIdx = -1;
+      goalSuggest.appendChild(h('div', 'goal-suggest-empty', 'no matching quest for “' + query + '”'));
+      return;
+    }
+    if (goalActiveIdx < 0 || goalActiveIdx >= goalMatches.length) goalActiveIdx = 0;
+    goalMatches.forEach(function (hit, idx) {
+      const st = questStatus(hit.quest);
+      const meta = CHAIN_STATUS[st] || CHAIN_STATUS.none;
+      const item = button('goal-suggest-item', '', 'plan ' + hit.name);
+      item.setAttribute('role', 'option');
+      item.setAttribute('data-status', st);
+      item.setAttribute('data-active', String(idx === goalActiveIdx));
+      item.setAttribute('aria-selected', String(idx === goalActiveIdx));
+      item.appendChild(h('span', 'goal-suggest-glyph', meta.glyph));
+      const nameSpan = h('span', 'goal-suggest-name');
+      appendHighlighted(nameSpan, hit.name, query);
+      item.appendChild(nameSpan);
+      if (st !== 'none') item.appendChild(h('span', 'goal-suggest-state', meta.label));
+      item.addEventListener('mousedown', function (e) {
+        e.preventDefault();
+        goalInput.value = hit.name;
+        closeGoalSuggest();
+        planGoal(hit.quest);
+      });
+      item.addEventListener('mouseenter', function () {
+        if (goalActiveIdx === idx) return;
+        goalActiveIdx = idx;
+        Array.prototype.forEach.call(goalSuggest.children, function (el, j) {
+          el.setAttribute('data-active', String(j === idx));
+          el.setAttribute('aria-selected', String(j === idx));
+        });
+      });
+      goalSuggest.appendChild(item);
+    });
   }
 
   function goalOf(plan) {
@@ -882,12 +964,15 @@ export function createHomeView(containerEl, handlers) {
     paintGoal();
   }
 
-  function planGoal() {
-    const text = goalInput.value.trim();
+  function planGoal(chosenQuest) {
+    const picked = chosenQuest && typeof chosenQuest === 'object' && (chosenQuest.title || chosenQuest.name) ? chosenQuest : null;
+    const text = picked ? (picked.name || picked.title) : goalInput.value.trim();
     if (!text) { goalInput.focus(); return; }
-    const q = findQuest(text);
+    const q = picked || findQuest(text);
     const title = q ? q.title : text;
     const name = q ? (q.name || q.title) : text;
+    if (q) goalInput.value = name;
+    closeGoalSuggest();
     const req = ++goalReq;
     const goal = { title: title, name: name };
     // loading goes up first: the handler may answer synchronously through updateGoalPlan()
@@ -1040,7 +1125,8 @@ export function createHomeView(containerEl, handlers) {
     const seen = {};
     index = list.map(function (q) {
       seen[q.title] = true;
-      return { q: q, hay: ((q.name || '') + ' ' + q.title).toLowerCase(), st: questStatus(q) };
+      const displayName = q.name || String(q.title || '').replace(/\/Quick guide$/i, '');
+      return { q: q, hay: (displayName + ' ' + q.title).toLowerCase(), prep: prepareQuest(displayName), st: questStatus(q) };
     });
     // rows of quests that left the list
     Object.keys(rowCache).forEach(function (t) { if (!seen[t]) delete rowCache[t]; });
@@ -1057,18 +1143,26 @@ export function createHomeView(containerEl, handlers) {
     idx.forEach(function (x) {
       const q = x.q;
       const st = x.st;
-      if (needle && x.hay.indexOf(needle) === -1) return;
+      let score = 0;
+      if (needle) {
+        score = fuzzyScoreName(needle, x.prep);
+        if (score <= 0 && x.hay.indexOf(needle) !== -1) score = 500;
+        if (score <= 0) return;
+      }
       const isQueued = !!(q.queued || queued[q.title]);
       if (filters.hideDone && st === 'done') return;
       if (filters.eligibleOnly && !(st === 'ready' || st === 'started' || (q.canDo === true && st !== 'done'))) return;
       if (filters.inProgressOnly && st !== 'started') return;
       if (filters.queuedOnly && !isQueued) return;
-      shown.push({ q: q, st: st, queued: isQueued });
+      shown.push({ q: q, st: st, queued: isQueued, score: score });
     });
 
-    const order = sortQuests(shown.map(function (x) { return x.q; }));
+    const baseOrder = sortQuests(shown.map(function (x) { return x.q; }));
     const byTitle = {};
     shown.forEach(function (x) { byTitle[x.q.title] = x; });
+    const order = needle
+      ? baseOrder.slice().sort(function (a, b) { return byTitle[b.title].score - byTitle[a.title].score; })
+      : baseOrder;
 
     clear(listCount);
     if (all.length) {
@@ -1350,15 +1444,57 @@ export function createHomeView(containerEl, handlers) {
 
   goalHead.addEventListener('click', function () {
     goalOpen = !goalOpen;
+    if (!goalOpen) closeGoalSuggest();
     paintGoal();
     if (goalOpen) goalInput.focus();
   });
-  goalGo.addEventListener('click', planGoal);
+  goalGo.addEventListener('click', function () { planGoal(); });
+  goalInput.addEventListener('input', function () {
+    goalSuggestOpen = true;
+    goalActiveIdx = 0;
+    paintGoalSuggest();
+  });
+  goalInput.addEventListener('focus', function () {
+    if (goalInput.value.trim()) {
+      goalSuggestOpen = true;
+      paintGoalSuggest();
+    }
+  });
+  goalInput.addEventListener('blur', function () { closeGoalSuggest(); });
   goalInput.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter') { e.preventDefault(); planGoal(); }
+    if (e.key === 'ArrowDown') {
+      if (!goalSuggestOpen && goalInput.value.trim()) {
+        goalSuggestOpen = true;
+        goalActiveIdx = 0;
+        paintGoalSuggest();
+      } else if (goalMatches.length) {
+        goalActiveIdx = (goalActiveIdx + 1) % goalMatches.length;
+        paintGoalSuggest();
+      }
+      e.preventDefault();
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      if (goalMatches.length) {
+        goalActiveIdx = (goalActiveIdx - 1 + goalMatches.length) % goalMatches.length;
+        paintGoalSuggest();
+      }
+      e.preventDefault();
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (goalSuggestOpen && goalActiveIdx >= 0 && goalMatches[goalActiveIdx]) {
+        planGoal(goalMatches[goalActiveIdx].quest);
+      } else {
+        planGoal();
+      }
+      return;
+    }
     if (e.key === 'Escape') {
       e.stopPropagation();
-      if (goalInput.value) goalInput.value = '';
+      if (goalSuggestOpen) closeGoalSuggest();
+      else if (goalInput.value) goalInput.value = '';
       else goalInput.blur();
     }
   });
