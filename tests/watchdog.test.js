@@ -27,7 +27,7 @@ import {
   createWatchdogBridge,
   resolveWatchdogDecision,
 } from '../src/alt1/watchdogBridge.js';
-import { parseQuickGuide } from '../src/parser/wikitext.js';
+import { normName, parseQuickGuide } from '../src/parser/wikitext.js';
 import { computeQuestEligibility, mergeQuestRequirements, parseQuestReqModule } from '../src/parser/tasks.js';
 import { createVisionBridgeService } from '../server/bridge.mjs';
 import { createServer } from '../server/index.mjs';
@@ -483,13 +483,19 @@ describe('Vision bridge 429 Retry-After & server Watchdog/WikiSync guards', () =
     ]);
     const elig = computeQuestEligibility(
       merged,
-      { 'cooks assistant': 'COMPLETED', 'waterfall quest': 'COMPLETED', 'the dig site': 'COMPLETED', 'desert treasure': 'NOT_STARTED', 'plagues end': 'NOT_STARTED' },
+      {
+        [normName("Cook's Assistant")]: 'COMPLETED',
+        [normName('Waterfall Quest')]: 'COMPLETED',
+        [normName('The Dig Site')]: 'COMPLETED',
+        [normName('Desert Treasure')]: 'NOT_STARTED',
+        [normName("Plague's End")]: 'NOT_STARTED',
+      },
       { firemaking: 60, magic: 70, agility: 60 },
       ["Cook's Assistant", 'Waterfall Quest', 'Desert Treasure', "Plague's End", 'Imp Catcher'],
     );
-    expect(elig['cooks assistant']).toBe(false); // already completed
-    expect(elig['desert treasure']).toBe(true);  // prereqs + skills met!
-    expect(elig['plagues end']).toBe(false);     // missing Desert Treasure + Agility 75
-    expect(elig['imp catcher']).toBe(true);      // no prereqs -> ready!
+    expect(elig[normName("Cook's Assistant")]).toBe(false); // already completed
+    expect(elig[normName('Desert Treasure')]).toBe(true);   // prereqs + skills met!
+    expect(elig[normName("Plague's End")]).toBe(false);     // missing Desert Treasure + Agility 75
+    expect(elig[normName('Imp Catcher')]).toBe(true);       // no prereqs -> ready!
   });
 });
