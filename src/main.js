@@ -88,7 +88,9 @@ import { computeStepNavigation } from './alt1/directionHelper.js';
 import { createQuestEventWatcher, detectQuestEventFromLine } from './alt1/autoQuestDetect.js';
 import { matchJournalObjective } from './alt1/progressEngine.js';
 import { createWatchdogBridge } from './alt1/watchdogBridge.js';
-import { compileWatchdogEnvelope } from './watchdog/compiler.js';
+import { compileWatchdogEnvelope, resolveStepCoords } from './watchdog/compiler.js';
+import { buildPrerequisiteChain, recommendNextQuests } from './quest/planner.js';
+import { buildRuneQlQuery, buildShoppingList, extractPrepItems } from './prep/bankPrep.js';
 import { createVisionBridge } from './bridge/visionBridge.js';
 import { createHomeView } from './ui/homeView.js';
 import { createGuideView } from './ui/guideView.js';
@@ -158,6 +160,14 @@ export async function bootApp(options = {}) {
   let bridgeStatus = null;
   let watchdogStatus = null;
   let wikiSyncTimer = null;
+  let activeCoords = Object.create(null);
+  let watchdogSummary = null;
+  let geShopping = null;
+  let activeGePrices = null;
+  let geReqGen = 0;
+  let activeGoalPlan = null;
+  let goalPlanGen = 0;
+  const prefetchedTitles = new Set();
   let lastSpokenKey = null;
   let openQuestToken = 0;
   let scanGen = 0;
@@ -401,6 +411,22 @@ export async function bootApp(options = {}) {
       };
     });
 
+    const inProgressCards = quests
+      .filter((q) => q.status === 'started' && q.title !== PATHWAY_TITLE && q.title !== lastTitle)
+      .slice(0, 3)
+      .map((q) => ({ title: q.title, name: q.name, done: q.done, total: q.total }));
+
+    const recommendations = (rmStatuses && rmEligible && questIndex.length)
+      ? recommendNextQuests({
+          questIndex,
+          questReqs: questReqs || {},
+          statuses: rmStatuses,
+          eligible: rmEligible,
+          optimalRank: optimalRank || {},
+          limit: 3,
+        }).filter((r) => r.title !== lastTitle)
+      : [];
+
     return {
       tab: activeTab,
       rsn: prefs.rsn || '',
@@ -408,6 +434,9 @@ export async function bootApp(options = {}) {
       companion: { connected: !!(companionHealth && companionHealth.ok) },
       filters: prefs,
       lastQuest,
+      inProgressCards,
+      recommendations,
+      goalPlan: activeGoalPlan,
       queue: queue.map((title) => {
         const counts = questDoneCounts(title);
         return { title, name: guideDisplayName(title), done: counts.done, total: counts.total };
@@ -476,6 +505,7 @@ export async function bootApp(options = {}) {
       ? taskAreaPage(parseTaskTitle(guide.title)?.area || '')
       : guide.title.replace(/\/Quick guide$/, '');
 
+    const prepExtracted = guide.tasks ? null : extractPrepItems(guide, prog.items || {});
     return {
       title: guide.title,
       name: guide.name || guideDisplayName(guide.title),
@@ -493,6 +523,9 @@ export async function bootApp(options = {}) {
       visionOption,
       lastAutoDecision,
       bridgeStatus: mergedBridgeStatus(),
+      watchdogSummary,
+      prepMissingCount: prepExtracted ? prepExtracted.missing.length : undefined,
+      geShopping,
       overlayPos: prefs.overlayPos || 'tc',
       overlayFree: {
         fx: prefs.overlayFreeX !== undefined ? prefs.overlayFreeX : 0.5,
@@ -662,9 +695,12 @@ export async function bootApp(options = {}) {
     getPrefs: () => store.getPrefs(),
     getTelemetry: () => {
       const vState = visionBridge ? visionBridge.getState() : null;
+      const wState = watchdogBridge ? watchdogBridge.getState() : watchdogStatus;
       return {
         ...(lastTelemetry || { running: false, auto: false, state: 'paused' }),
         visionActive: !!(vState && vState.active),
+        watchdogRunning: !!(wState && wState.running),
+        watchdogActive: !!(wState && wState.active),
         visionOption,
       };
     },
@@ -672,14 +708,21 @@ export async function bootApp(options = {}) {
 
   function setStepDoneInternal(step, done, fromAuto = false) {
     if (!guide || !step) return;
-    const keys = [stepKey(step)];
+    const sk = stepKey(step);
+    const keys = [sk];
     (step.subs || []).forEach((_, k) => keys.push(subKey(step, k)));
     store.setStepsDoneBulk(guide.title, keys, done);
-    renderActiveView();
+    const finishedNow = done && allStepsDone();
+    const hasSubs = Array.isArray(step.subs) && step.subs.length > 0;
+    if (!finishedNow && !hasSubs && activeView === 'guide' && typeof guideView.patchSteps === 'function') {
+      guideView.patchSteps({ steps: [{ key: sk, done }], currentIndex: currentStepIndex() });
+    } else {
+      renderActiveView();
+    }
     if (overlay.isRunning()) overlay.paint();
     if (done) {
-      if (fromAuto) overlay.flash(allStepsDone() ? '✓ Quest complete!' : '✓ Auto-ticked', 'ok');
-      if (allStepsDone()) onQuestFinished();
+      if (fromAuto) overlay.flash(finishedNow ? '✓ Quest complete!' : '✓ Auto-ticked', 'ok');
+      if (finishedNow) onQuestFinished();
       else speakCurrentStep(false);
     }
   }
@@ -778,6 +821,7 @@ export async function bootApp(options = {}) {
     setItemChecked: (name, checked) => {
       if (guide) {
         store.setItemChecked(guide.title, name, checked);
+        refreshGeShoppingFromPrices();
         renderActiveView();
       }
     },
@@ -942,10 +986,95 @@ export async function bootApp(options = {}) {
     } catch { return false; }
   }
 
+  function collectCoordLookupNames(steps) {
+    const out = [];
+    const seen = new Set();
+    for (const s of steps || []) {
+      if (!s || (Array.isArray(s.maps) && s.maps.length)) continue;
+      for (const n of s.npcNames || []) {
+        const clean = String(n || '').trim();
+        if (clean.length >= 3 && !seen.has(clean.toLowerCase())) {
+          seen.add(clean.toLowerCase());
+          out.push(clean);
+          if (out.length >= 30) return out;
+        }
+      }
+    }
+    return out;
+  }
+
+  function refreshWatchdogSummary() {
+    if (!guide || guide.tasks || !flatSteps.length) {
+      watchdogSummary = null;
+      return;
+    }
+    const c = compileWatchdogEnvelope(guide.name || guide.title, flatSteps, {
+      resolvedCoords: activeCoords,
+      includeToasts: true,
+      includeShortestPath: false,
+      toastAscii: true,
+    });
+    watchdogSummary = {
+      triggers: c.counts.total,
+      coords: c.counts.location,
+      inv: c.counts.itemGain + c.counts.itemLoss,
+    };
+  }
+
+  async function hydrateQuestCoords(targetGuide, steps, token) {
+    if (!targetGuide || targetGuide.tasks || !api.isCompanionAvailable()) return;
+    const names = collectCoordLookupNames(steps);
+    if (!names.length) return;
+    const res = await api.resolveCoords(names);
+    if (token !== openQuestToken || activeView !== 'guide' || !guide || guide.title !== targetGuide.title) return;
+    if (!res || !res.ok || !res.coords) return;
+    activeCoords = res.coords;
+    const hits = resolveStepCoords(flatSteps, activeCoords);
+    let updatedSteps = 0;
+    let prevStep = null;
+    for (let i = 0; i < flatSteps.length; i++) {
+      const s = flatSteps[i];
+      const hit = hits[i];
+      if (s && (!s.maps || !s.maps.length) && hit && hit.coord) {
+        s.maps = [{ x: hit.coord.x, y: hit.coord.z, plane: hit.coord.level, caption: hit.place, resolved: true }];
+        s.navigation = computeStepNavigation(s, prevStep);
+        if (s.navigation && s.navigation.summaryLine) s.navSummary = s.navigation.summaryLine;
+        updatedSteps++;
+      }
+      prevStep = s;
+    }
+    refreshWatchdogSummary();
+    if (updatedSteps > 0) renderActiveView();
+    else pushBridgeUiUpdate();
+  }
+
   async function copyWatchdogPack() {
     if (activeView !== 'guide' || !guide || guide.tasks || !flatSteps.length) return false;
+    const myToken = openQuestToken;
+    const targetTitle = guide.title;
+    const isStale = () => myToken !== openQuestToken || activeView !== 'guide' || !guide || guide.title !== targetTitle;
     const WATCHDOG_MAX_BYTES = 9999;
-    const compiled = compileWatchdogEnvelope(guide.name || guide.title, flatSteps);
+    // If background coord resolution hasn't landed yet, give it a brief window so resolved NPC coords are included.
+    if (api.isCompanionAvailable() && Object.keys(activeCoords).length === 0) {
+      const names = collectCoordLookupNames(flatSteps);
+      if (names.length) {
+        try {
+          const res = await Promise.race([
+            api.resolveCoords(names),
+            new Promise((r) => setTimeout(() => r(null), 1200)),
+          ]);
+          if (isStale()) return false;
+          if (res && res.ok && res.coords) activeCoords = res.coords;
+        } catch { /* proceed with native maps */ }
+      }
+    }
+    if (isStale()) return false;
+    const compiled = compileWatchdogEnvelope(guide.name || guide.title, flatSteps, {
+      resolvedCoords: activeCoords,
+      includeToasts: true,
+      includeShortestPath: false,
+      toastAscii: true,
+    });
     if (!compiled.triggers.length) {
       guideStatus = 'no Watchdog triggers found for this guide.';
       renderActiveView();
@@ -957,6 +1086,7 @@ export async function bootApp(options = {}) {
     let emittedCount = compiled.counts.total;
     if (api.isCompanionAvailable()) {
       const packed = await api.packWatchdog(compiled.envelope);
+      if (isStale()) return false;
       if (packed && packed.ok && packed.token) {
         token = packed.token;
         byteLen = new TextEncoder().encode(token).length;
@@ -976,8 +1106,11 @@ export async function bootApp(options = {}) {
       return false;
     }
     const copied = await copyTextToClipboard(token);
+    if (isStale()) return false;
     const kb = (byteLen / 1024).toFixed(1);
-    const summary = `${emittedCount} triggers · ${kb} KB ${format.toUpperCase()}`;
+    const coordCount = compiled.counts.location;
+    const pathBit = compiled.counts.shortestPath ? ` · ${compiled.counts.shortestPath} 3d paths` : '';
+    const summary = `${emittedCount} triggers (${coordCount} coords · ${compiled.counts.toast || 0} toasts${pathBit}) · ${kb} KB ${format.toUpperCase()}`;
     guideStatus = copied
       ? `Watchdog pack copied (${summary}) — in RS3: Watchdog → Import → Ctrl+V.`
       : `Watchdog pack built (${summary}), but clipboard copy failed.`;
@@ -985,9 +1118,117 @@ export async function bootApp(options = {}) {
     if (copied && inAlt1() && prefs.autoOn && prefs.watchdogBridge !== false && !watchdogBridge.isRunning()) {
       watchdogBridge.start();
     }
-    overlay.flash(copied ? `⚡ Watchdog pack copied (${emittedCount})` : 'Watchdog copy failed', copied ? 'ok' : 'warn');
+    overlay.flash(copied ? `⚡ Watchdog copied (${emittedCount})` : 'Watchdog copy failed', copied ? 'ok' : 'warn');
     renderActiveView();
     return copied;
+  }
+
+  async function copyBankQuery() {
+    if (activeView !== 'guide' || !guide || guide.tasks) return false;
+    const myToken = openQuestToken;
+    const targetTitle = guide.title;
+    const prog = store.getProgress(targetTitle);
+    const extracted = extractPrepItems(guide, prog.items || {});
+    const targetItems = extracted.missing.length ? extracted.missing : extracted.all;
+    if (!targetItems.length) {
+      guideStatus = 'no prep items listed for this quest.';
+      renderActiveView();
+      return false;
+    }
+    const query = buildRuneQlQuery(targetItems);
+    if (!query) return false;
+    const copied = await copyTextToClipboard(query);
+    if (myToken !== openQuestToken || activeView !== 'guide' || !guide || guide.title !== targetTitle) return false;
+    guideStatus = copied
+      ? `bank search copied (${targetItems.length} items) — paste into RS3 Bank Search / RuneQL (Ctrl+V).`
+      : 'bank search clipboard copy failed.';
+    overlay.flash(copied ? `🏦 Bank query copied (${targetItems.length})` : 'Bank copy failed', copied ? 'ok' : 'warn');
+    renderActiveView();
+    return copied;
+  }
+
+  function refreshGeShoppingFromPrices() {
+    if (!guide || guide.tasks || !activeGePrices) return;
+    const prog = store.getProgress(guide.title);
+    const extracted = extractPrepItems(guide, prog.items || {});
+    geShopping = buildShoppingList(extracted.all, activeGePrices);
+    if (activeView === 'guide' && typeof guideView.updateGeShopping === 'function') {
+      guideView.updateGeShopping(geShopping);
+    }
+  }
+
+  async function loadGePricesForGuide() {
+    if (activeView !== 'guide' || !guide || guide.tasks) return null;
+    const myToken = openQuestToken;
+    const myGen = ++geReqGen;
+    const targetTitle = guide.title;
+    const prog = store.getProgress(targetTitle);
+    const extracted = extractPrepItems(guide, prog.items || {});
+    const items = extracted.all;
+    if (!items.length) {
+      activeGePrices = {};
+      const empty = { rows: [], totalGp: 0, totalFormatted: '0 gp', tradeableCount: 0, untradeableCount: 0 };
+      geShopping = empty;
+      return empty;
+    }
+    const names = [...new Set(items.map((it) => it.dose || it.name).filter(Boolean))];
+    const res = await api.fetchGePrices(names);
+    if (myGen !== geReqGen || myToken !== openQuestToken || activeView !== 'guide' || !guide || guide.title !== targetTitle) return null;
+    if (!res || !res.ok) {
+      const errState = { error: (res && res.error) || 'could not load live GE prices (check companion)' };
+      geShopping = errState;
+      return errState;
+    }
+    activeGePrices = res.prices || {};
+    const latestItems = extractPrepItems(guide, store.getProgress(targetTitle).items || {}).all;
+    const list = buildShoppingList(latestItems, activeGePrices);
+    geShopping = list;
+    return list;
+  }
+
+  function prefetchTitleSilent(title) {
+    if (!title || !api.isCompanionAvailable() || prefetchedTitles.has(title)) return;
+    if (title === PATHWAY_TITLE || parseTaskTitle(title)) return;
+    if (store.getCache('guides', title, GUIDE_TTL_MS)) {
+      prefetchedTitles.add(title);
+      return;
+    }
+    prefetchedTitles.add(title);
+    api.prefetchGuides([title]);
+  }
+
+  async function planGoalQuest(name, title) {
+    const queryName = String(name || (title ? guideDisplayName(title) : '') || '').trim();
+    if (!queryName) return null;
+    const myGen = ++goalPlanGen;
+    await ensureQuestReqs(false);
+    if (myGen !== goalPlanGen) return null;
+    const chain = buildPrerequisiteChain(queryName, {
+      questIndex,
+      questReqs: questReqs || {},
+      statuses: rmStatuses || {},
+      levels: rmLevels || {},
+    });
+    if (!chain) {
+      activeGoalPlan = { goal: queryName, error: 'could not find requirement data for ' + queryName };
+      return activeGoalPlan;
+    }
+    activeGoalPlan = {
+      goal: chain.target.name,
+      alreadyDoneCount: chain.alreadyDoneCount,
+      chain: chain.remainingQuests.map((q) => ({
+        title: q.title,
+        name: q.name,
+        status: q.status === 'STARTED' ? 'started' : q.eligible === true ? 'ready' : q.eligible === null ? 'unknown' : 'locked',
+        ready: q.eligible === true,
+      })),
+      skills: chain.missingSkills.map((s) => ({
+        skill: s.skill,
+        have: s.have,
+        need: s.need,
+      })),
+    };
+    return activeGoalPlan;
   }
 
   const visionBridge = createVisionBridge({
@@ -1190,6 +1431,7 @@ export async function bootApp(options = {}) {
           store.setItemChecked(scanTitle, r.name, true);
         }
       });
+      refreshGeShoppingFromPrices();
       scanStatus = `${okCount}/${items.length} spotted on screen`;
       guideView.updateScanResults(results, scanStatus);
       overlay.flash(`Backpack: ${okCount}/${items.length} ready`, okCount === items.length ? 'ok' : 'warn');
@@ -1560,6 +1802,11 @@ export async function bootApp(options = {}) {
     lastScanResults = null;
     lastAutoDecision = null;
     visionOption = null;
+    activeCoords = Object.create(null);
+    watchdogSummary = null;
+    geShopping = null;
+    activeGePrices = null;
+    geReqGen++;
     lastSpokenKey = null;
     watchdogBridge.stop();
     watchdogBridge.reset();
@@ -1640,10 +1887,12 @@ export async function bootApp(options = {}) {
     isLoadingGuide = false;
     guide = parsed;
     flatSteps = hydrateFlatSteps(guide);
+    refreshWatchdogSummary();
     if (guideStatus === 'loading guide…') guideStatus = '';
     store.setLastQuest(title);
     renderActiveView();
     guideView.scrollToCurrent();
+    hydrateQuestCoords(guide, flatSteps, token).catch(() => {});
 
     // Auto-arm leaned-back modes inside Alt1 + Watchdog beacon listener + WikiSync poll
     let armed = false;
@@ -1827,6 +2076,26 @@ export async function bootApp(options = {}) {
   const homeView = createHomeView(homeEl, {
     onOpenQuest: (title) => openQuest(title),
     onOpenTask: (area, tier) => openQuest(taskTitle(area, tier)),
+    onHoverQuest: (title) => prefetchTitleSilent(title),
+    onPlanGoal: (name, title) => planGoalQuest(name, title),
+    onQueueChain(titles) {
+      if (!Array.isArray(titles) || !titles.length) return;
+      const chain = [...new Set(titles.filter(Boolean))];
+      if (!chain.length) return;
+      const chainSet = new Set(chain);
+      const cur = store.getQueue();
+      let insertAt = cur.length;
+      for (let i = 0; i < cur.length; i++) {
+        if (chainSet.has(cur[i])) {
+          insertAt = i;
+          break;
+        }
+      }
+      const prefix = cur.slice(0, insertAt).filter((t) => !chainSet.has(t));
+      const suffix = cur.slice(insertAt).filter((t) => !chainSet.has(t));
+      store.setQueue([...prefix, ...chain, ...suffix]);
+      renderActiveView();
+    },
     onSyncRsn: (rsn, force) => syncRuneMetrics(rsn, force),
     onManualRmImport(jsonText) {
       const parsed = parseRmPayload(jsonText);
@@ -1921,6 +2190,7 @@ export async function bootApp(options = {}) {
       store.clearQuestProgress(guide.title);
       guideStatus = '';
       lastScanResults = null;
+      refreshGeShoppingFromPrices();
       renderActiveView();
       if (overlay.isRunning()) overlay.paint();
     },
@@ -1929,6 +2199,13 @@ export async function bootApp(options = {}) {
     onToggleAuto: () => toggleAuto(),
     onToggleVision: () => toggleVision(),
     onCopyWatchdogPack: () => copyWatchdogPack(),
+    onCopyBankQuery: () => copyBankQuery(),
+    onLoadGePrices: () => loadGePricesForGuide(),
+    onQueueNextQuest(title) {
+      if (!title) return;
+      if (!store.getQueue().includes(title)) store.toggleQueue(title);
+      renderActiveView();
+    },
     onScanVisionNow: () => {
       if (activeView === 'guide' && guide && !guide.tasks) {
         visionBridge.triggerNow(true);
@@ -1944,6 +2221,7 @@ export async function bootApp(options = {}) {
     onToggleItem(name, checked) {
       if (!guide) return;
       store.setItemChecked(guide.title, name, checked);
+      refreshGeShoppingFromPrices();
       renderActiveView();
     },
     onOpenMap(pins, activeIdx, title) {
@@ -2063,6 +2341,12 @@ export async function bootApp(options = {}) {
       } else if (e.key === 's' || e.key === 'S') {
         e.preventDefault();
         speakCurrentStep(true);
+      } else if (e.key === 'w' || e.key === 'W') {
+        e.preventDefault();
+        copyWatchdogPack();
+      } else if (e.key === 'b' || e.key === 'B') {
+        e.preventDefault();
+        copyBankQuery();
       }
     }
   }

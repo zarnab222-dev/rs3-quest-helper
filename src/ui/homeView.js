@@ -17,6 +17,14 @@
  *   onLoadAllTasks()
  *   onReloadArea(areaName)
  *   onSelectTab(tab)              'quests' | 'tasks'
+ *   onHoverQuest(title)           the pointer (or keyboard focus) rested 75ms on a quest row or
+ *                                 card: a hint to pre-warm that guide
+ *   onPlanGoal(name, title)       "plan a goal quest": the typed quest, resolved against the list
+ *                                 (title = the quest id, name = its display name; both are the
+ *                                 typed text when nothing matched). may return a goalPlan or a
+ *                                 promise of one; otherwise push it with updateGoalPlan(). the
+ *                                 planner bar only exists when this handler is wired
+ *   onQueueChain(titles)          "queue chain (N)": the plan's open quests in order, goal last
  *
  * model (every field optional, missing fields keep the previous / local value):
  *   tab        'quests' | 'tasks'
@@ -40,9 +48,22 @@
  *                 tiers: [{ name, done?, total?, tasks?: [{ name, description?, done? }] }] }]
  *   taskCounts { done, total }     (computed from areas when absent)
  *   status     string — list status line ("loading quest list…")
+ *   inProgressCards [{ title, name?, done?, total?, stepText? }]   "▶ continue" cards (first 3;
+ *              the resume card's quest is left out). progress falls back to the quest list
+ *   recommendations [{ title, name?, unlocks?, rank?, reason? }]   "◆ up next" cards (first 3);
+ *              rank is shown as-is (#1 first). the strip is hidden when both lists are empty
+ *   goalPlan   { goal: title | { title, name? }, loading?, error?,
+ *                chain: [{ title, name?, status?, ready? }]   prerequisites in the order to do them
+ *                skills: [{ skill, have?, need }] } | null    (current / required also accepted)
+ *              absent keeps the plan already shown; push one in place with updateGoalPlan()
  *
  * returns { render(model), setTab(tab), focusSearch(), showManualRmImport(show, rsn),
- *           showQuestSwitchBanner(event, onSwitch, opts?), hideQuestSwitchBanner(), destroy() }
+ *           showQuestSwitchBanner(event, onSwitch, opts?), hideQuestSwitchBanner(),
+ *           updateGoalPlan(goalPlan), destroy() }
+ *
+ * updateGoalPlan(goalPlan) paints the planner drawer (and opens it) without touching the list.
+ * search and filter changes only re-sort the list: rows are built once and reused while their
+ * quest's status, rank and progress stay the same.
  *
  * destroy() drops the document key listener and the toast timer; render() does nothing after it.
  *
@@ -57,6 +78,19 @@ import { createQuestSwitchBanner } from './guideView.js';
 
 const RM_URL = 'https://apps.runescape.com/runemetrics/quests?user=';
 const TASK_MATCHES_MAX = 8;
+const HOVER_MS = 75;
+const UPNEXT_MAX = 3;
+let goalListSeq = 0;
+
+// the goal planner's chain rows: same marks as the list, with a lock for "not yet"
+const CHAIN_STATUS = {
+  done: { glyph: '✓', label: 'done' },
+  started: { glyph: '▶', label: 'in progress' },
+  ready: { glyph: '◆', label: 'ready' },
+  unknown: { glyph: '?', label: 'check skills' },
+  locked: { glyph: '🔒', label: 'locked' },
+  none: { glyph: '○', label: 'to do' },
+};
 
 const STATUS = {
   done: { cls: 'is-done', glyph: '✓', label: 'done' },
@@ -176,6 +210,19 @@ export function createHomeView(containerEl, handlers) {
   let queueCollapsed = null; // null = automatic: collapse once it is longer than two
   let destroyed = false;
   const areaOpen = {}; // area name -> explicit user choice
+  // search index: built once per quest list (each render), reused per keystroke
+  let indexRef = null;
+  let index = [];
+  // title -> { el, sig }: a row is rebuilt only when what it shows changed
+  let rowCache = {};
+  let hoverTimer = null;
+  let hoverTitle = null;
+  let upnextSig = null;
+  const goalWired = typeof on.onPlanGoal === 'function';
+  let goalOpen = false;
+  let goalPlan = null;
+  let goalReq = 0;
+  let goalListRef = null;
 
   // ---- static skeleton --------------------------------------------------
   clear(containerEl);
@@ -205,9 +252,44 @@ export function createHomeView(containerEl, handlers) {
   const scroll = h('div', 'home-scroll');
   const lead = h('div', 'home-lead');
   const resumeSlot = h('div', 'resume-slot');
+  const upnextSlot = h('div', 'upnext-slot');
   const queueSlot = h('div', 'queue-slot');
   lead.appendChild(resumeSlot);
+  lead.appendChild(upnextSlot);
   lead.appendChild(queueSlot);
+
+  // goal / prerequisite chain planner: built once, so its input keeps focus across renders
+  const goalDrawer = h('section', 'goal-drawer hidden');
+  const goalHead = button('goal-head', '', 'plan the prerequisite chain for any quest');
+  goalHead.setAttribute('aria-expanded', 'false');
+  const goalCaret = h('span', 'caret', '▸');
+  const goalHeadSum = h('span', 'goal-head-sum');
+  goalHead.appendChild(goalCaret);
+  goalHead.appendChild(h('span', 'goal-head-glyph emoji', '🎯'));
+  goalHead.appendChild(h('span', 'goal-head-title', 'plan a goal quest'));
+  goalHead.appendChild(goalHeadSum);
+  const goalBody = h('div', 'goal-body hidden');
+  const goalForm = h('div', 'goal-form');
+  const goalInput = h('input', 'input goal-input');
+  goalInput.type = 'text';
+  goalInput.autocomplete = 'off';
+  goalInput.spellcheck = false;
+  goalInput.placeholder = 'any quest, e.g. Plague\'s End';
+  goalInput.setAttribute('aria-label', 'goal quest');
+  const goalOptions = h('datalist');
+  goalOptions.id = 'goal-quests-' + (++goalListSeq);
+  goalInput.setAttribute('list', goalOptions.id);
+  const goalGo = button('btn btn-primary goal-go', 'plan', 'work out the quests and skills still between you and this quest');
+  goalForm.appendChild(goalInput);
+  goalForm.appendChild(goalGo);
+  goalForm.appendChild(goalOptions);
+  const goalResult = h('div', 'goal-result');
+  goalResult.setAttribute('aria-live', 'polite');
+  goalBody.appendChild(goalForm);
+  goalBody.appendChild(goalResult);
+  goalDrawer.appendChild(goalHead);
+  goalDrawer.appendChild(goalBody);
+  if (goalWired) lead.appendChild(goalDrawer);
 
   const tools = h('div', 'home-tools');
   const toolRow = h('div', 'tool-row');
@@ -395,6 +477,8 @@ export function createHomeView(containerEl, handlers) {
     tab = t;
     if (notify) call('onSelectTab', tab);
     renderTabs();
+    renderUpNext();
+    paintGoal();
     renderQueue();
     renderTools();
     renderList();
@@ -515,6 +599,317 @@ export function createHomeView(containerEl, handlers) {
     queueSlot.appendChild(box);
   }
 
+  // ---- hover prefetch ---------------------------------------------------
+  function hoverStart(title) {
+    if (typeof on.onHoverQuest !== 'function' || !title || destroyed) return;
+    // pointerenter and mouseenter both arrive for one hover
+    if (hoverTimer && hoverTitle === title) return;
+    if (hoverTimer) clearTimeout(hoverTimer);
+    hoverTitle = title;
+    hoverTimer = setTimeout(function () {
+      hoverTimer = null;
+      if (!destroyed) call('onHoverQuest', title);
+    }, HOVER_MS);
+  }
+
+  function hoverEnd(title) {
+    if (hoverTimer && hoverTitle === title) {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+  }
+
+  function prefetchOn(el, title) {
+    if (typeof on.onHoverQuest !== 'function') return;
+    function start() { hoverStart(title); }
+    function end() { hoverEnd(title); }
+    el.addEventListener('pointerenter', start);
+    el.addEventListener('mouseenter', start);
+    el.addEventListener('focusin', start);
+    el.addEventListener('pointerleave', end);
+    el.addEventListener('mouseleave', end);
+    el.addEventListener('focusout', end);
+  }
+
+  // ---- continue & up next strip -----------------------------------------
+  function lastQuestTitle() {
+    const last = model.lastQuest;
+    return typeof last === 'string' ? last : last && last.title;
+  }
+
+  function upnextCard(kind, entry) {
+    const q = questByTitle(entry.title) || {};
+    const name = entry.name || q.name || entry.title;
+    const card = button('upnext-card', '', (kind === 'progress' ? 'resume ' : 'open ') + name);
+    card.setAttribute('data-kind', kind);
+    card.appendChild(h('span', 'upnext-glyph', kind === 'progress' ? '▶' : '◆'));
+    const main = h('span', 'upnext-main');
+    main.appendChild(h('span', 'upnext-name', name));
+    if (kind === 'progress') {
+      const total = num(entry.total !== undefined ? entry.total : q.total);
+      const done = num(entry.done !== undefined ? entry.done : q.done);
+      const sub = h('span', 'upnext-sub');
+      if (total > 0) {
+        sub.appendChild(bar(done, total, 'upnext-bar'));
+        sub.appendChild(h('span', 'upnext-prog mono', done + '/' + total));
+      } else {
+        sub.appendChild(h('span', 'upnext-prog', 'in progress'));
+      }
+      main.appendChild(sub);
+      if (entry.stepText) main.appendChild(h('span', 'upnext-peek', entry.stepText));
+    } else {
+      const unlocks = entry.unlocks !== undefined ? entry.unlocks : entry.unlockCount;
+      let rank = null;
+      if (typeof entry.rank === 'number' && isFinite(entry.rank)) rank = entry.rank;
+      else if (typeof q.optimalRank === 'number' && isFinite(q.optimalRank)) rank = q.optimalRank + 1;
+      const bits = [];
+      if (unlocks !== undefined && unlocks !== null) bits.push('unlocks ' + num(unlocks));
+      if (rank !== null) bits.push('#' + rank);
+      if (bits.length) {
+        const b = h('span', 'upnext-badge mono', bits.join(' · '));
+        b.title = (unlocks !== undefined && unlocks !== null ? 'finishing it opens ' + num(unlocks) + ' more quest' + (num(unlocks) === 1 ? '' : 's') : '')
+          + (rank !== null ? (unlocks !== undefined && unlocks !== null ? ' · ' : '') + 'optimal-order rank ' + rank : '');
+        main.appendChild(b);
+      }
+      if (entry.reason) main.appendChild(h('span', 'upnext-peek', entry.reason));
+    }
+    card.appendChild(main);
+    card.addEventListener('click', function () { call('onOpenQuest', entry.title); });
+    prefetchOn(card, entry.title);
+    return card;
+  }
+
+  function renderUpNext() {
+    const lastTitle = lastQuestTitle();
+    const valid = function (e) { return e && typeof e === 'object' && e.title; };
+    const prog = tab === 'tasks' ? [] : (Array.isArray(model.inProgressCards) ? model.inProgressCards : [])
+      .filter(function (e) { return valid(e) && e.title !== lastTitle; }).slice(0, UPNEXT_MAX);
+    const recs = tab === 'tasks' ? [] : (Array.isArray(model.recommendations) ? model.recommendations : [])
+      .filter(valid).slice(0, UPNEXT_MAX);
+    // the strip only changes with its own data: skip the rebuild otherwise
+    const sig = JSON.stringify([prog, recs, recs.map(function (e) {
+      const q = questByTitle(e.title);
+      return q ? [q.name, q.optimalRank] : null;
+    }), prog.map(function (e) {
+      const q = questByTitle(e.title);
+      return q ? [q.name, q.done, q.total] : null;
+    })]);
+    if (sig === upnextSig) return;
+    upnextSig = sig;
+    clear(upnextSlot);
+    if (!prog.length && !recs.length) return;
+    const strip = h('section', 'upnext-strip');
+    function group(kind, title, list) {
+      if (!list.length) return;
+      const g = h('div', 'upnext-group');
+      g.setAttribute('data-kind', kind);
+      g.appendChild(h('div', 'upnext-group-title', title));
+      const cards = h('div', 'upnext-cards');
+      list.forEach(function (e) { cards.appendChild(upnextCard(kind, e)); });
+      g.appendChild(cards);
+      strip.appendChild(g);
+    }
+    group('progress', '▶ continue', prog);
+    group('next', '◆ up next', recs);
+    upnextSlot.appendChild(strip);
+  }
+
+  // ---- goal / prerequisite chain planner --------------------------------
+  function lower(v) {
+    return String(v === undefined || v === null ? '' : v).trim().toLowerCase();
+  }
+
+  function fillGoalOptions() {
+    const list = quests();
+    if (goalListRef === list) return;
+    goalListRef = list;
+    clear(goalOptions);
+    const frag = document.createDocumentFragment();
+    list.forEach(function (q) {
+      if (questStatus(q) === 'done') return;
+      const o = h('option');
+      o.value = q.name || q.title;
+      frag.appendChild(o);
+    });
+    goalOptions.appendChild(frag);
+  }
+
+  function findQuest(text) {
+    const want = lower(text);
+    const list = quests();
+    for (let i = 0; i < list.length; i++) {
+      if (lower(list[i].name) === want || lower(list[i].title) === want) return list[i];
+    }
+    return null;
+  }
+
+  function goalOf(plan) {
+    const g = plan && (plan.goal !== undefined ? plan.goal : plan.goalTitle || plan.title);
+    if (!g) return null;
+    if (typeof g === 'string') {
+      const q = questByTitle(g) || findQuest(g);
+      return { title: q ? q.title : g, name: q ? (q.name || q.title) : g };
+    }
+    if (!g.title && !g.name) return null;
+    const q = g.title ? questByTitle(g.title) : null;
+    return { title: g.title || g.name, name: g.name || (q && q.name) || g.title, status: g.status, ready: g.ready };
+  }
+
+  function chainOf(plan) {
+    const raw = plan ? (plan.chain || plan.steps || plan.quests) : null;
+    return (Array.isArray(raw) ? raw : []).map(function (e) {
+      const c = typeof e === 'string' ? { title: e } : e;
+      if (!c || !(c.title || c.name)) return null;
+      const title = c.title || c.name;
+      const q = questByTitle(title) || {};
+      const rawStatus = lower(c.status);
+      const status = (rawStatus === 'unknown' || rawStatus === 'unverified')
+        ? 'unknown'
+        : (c.status !== undefined || c.ready !== undefined
+          ? questStatus({ status: c.status, canDo: c.ready, done: c.done, total: c.total })
+          : questStatus(q));
+      return { title: title, name: c.name || q.name || title, status: status };
+    }).filter(Boolean);
+  }
+
+  function skillsOf(plan) {
+    const raw = plan ? (plan.skills || plan.skillGaps) : null;
+    return (Array.isArray(raw) ? raw : []).map(function (s) {
+      if (typeof s === 'string') return { text: s };
+      if (!s) return null;
+      const skill = s.skill || s.name || '';
+      const haveRaw = s.have !== undefined ? s.have : s.current !== undefined ? s.current : s.level;
+      const needRaw = s.need !== undefined ? s.need : s.required !== undefined ? s.required : s.target;
+      if (!skill || needRaw === undefined || needRaw === null) return null;
+      const need = num(needRaw);
+      if (haveRaw === undefined || haveRaw === null) return { text: skill + ' ' + need };
+      const have = num(haveRaw);
+      return { text: skill + ' ' + have + '→' + need + ' (+' + Math.max(0, need - have) + ')' };
+    }).filter(Boolean);
+  }
+
+  function goalQueueTitles(plan) {
+    const goal = goalOf(plan);
+    const titles = [];
+    chainOf(plan).forEach(function (c) {
+      if (c.status !== 'done' && titles.indexOf(c.title) === -1) titles.push(c.title);
+    });
+    if (goal && titles.indexOf(goal.title) === -1) {
+      const gq = questByTitle(goal.title);
+      if (!(gq && questStatus(gq) === 'done')) titles.push(goal.title);
+    }
+    return titles;
+  }
+
+  function paintGoal() {
+    if (!goalWired) return;
+    goalDrawer.classList.toggle('hidden', tab === 'tasks');
+    goalDrawer.classList.toggle('open', goalOpen);
+    goalHead.setAttribute('aria-expanded', String(goalOpen));
+    goalCaret.textContent = goalOpen ? '▾' : '▸';
+    goalBody.classList.toggle('hidden', !goalOpen);
+    if (goalOpen) fillGoalOptions();
+
+    const plan = goalPlan && typeof goalPlan === 'object' ? goalPlan : null;
+    const goal = goalOf(plan);
+    const chain = chainOf(plan);
+    const skills = skillsOf(plan);
+    const left = chain.filter(function (c) { return c.status !== 'done'; }).length;
+    goalHeadSum.textContent = goal && !plan.loading && !plan.error
+      ? goal.name + (left ? ' · ' + left + ' left' : ' · ready')
+      : '';
+    clear(goalResult);
+    if (!plan) return;
+    const who = goal ? goal.name : 'that quest';
+    if (plan.loading) {
+      goalResult.appendChild(h('div', 'goal-status', '… planning the chain to ' + who));
+      return;
+    }
+    if (plan.error) {
+      const err = h('div', 'goal-status is-bad');
+      err.appendChild(h('span', 'badge is-bad', '✕ error'));
+      err.appendChild(document.createTextNode(' ' + plan.error));
+      goalResult.appendChild(err);
+      return;
+    }
+    const titleRow = h('div', 'goal-plan-title');
+    titleRow.appendChild(h('span', 'goal-plan-name', '🎯 ' + who));
+    titleRow.appendChild(h('span', 'goal-plan-left mono', left
+      ? left + ' quest' + (left === 1 ? '' : 's') + ' first'
+      : skills.length ? 'skills only' : '✓ ready'));
+    goalResult.appendChild(titleRow);
+
+    if (!chain.length && !skills.length) {
+      goalResult.appendChild(h('div', 'goal-status is-done', '✓ nothing left in the way — ' + who + ' is ready'));
+    }
+    if (chain.length) {
+      const ol = h('ol', 'goal-chain-list');
+      chain.forEach(function (c, i) {
+        const st = CHAIN_STATUS[c.status] || CHAIN_STATUS.none;
+        const li = h('li', 'goal-chain-item');
+        li.setAttribute('data-status', c.status);
+        const open = button('goal-chain-open', '', 'open ' + c.name);
+        open.appendChild(h('span', 'goal-chain-pos mono', String(i + 1)));
+        open.appendChild(h('span', 'goal-chain-glyph', st.glyph));
+        open.appendChild(h('span', 'goal-chain-name', c.name));
+        open.appendChild(h('span', 'goal-chain-state', st.label));
+        open.addEventListener('click', function () { call('onOpenQuest', c.title); });
+        prefetchOn(open, c.title);
+        li.appendChild(open);
+        ol.appendChild(li);
+      });
+      goalResult.appendChild(ol);
+    }
+    if (skills.length) {
+      const pills = h('div', 'goal-skill-pills');
+      pills.appendChild(h('span', 'goal-skill-label', 'skills'));
+      skills.forEach(function (s) { pills.appendChild(h('span', 'goal-skill mono', s.text)); });
+      goalResult.appendChild(pills);
+    }
+    if (typeof on.onQueueChain === 'function') {
+      const titles = goalQueueTitles(plan);
+      const q = button('btn goal-queue', '★ queue chain (' + titles.length + ')', 'pin these quests to your queue in this order, goal last');
+      q.disabled = !titles.length;
+      q.addEventListener('click', function () { call('onQueueChain', titles.slice()); });
+      goalResult.appendChild(q);
+    }
+  }
+
+  function updateGoalPlan(plan) {
+    if (destroyed) return;
+    goalPlan = plan && typeof plan === 'object' ? plan : null;
+    if (goalPlan) goalOpen = true;
+    paintGoal();
+  }
+
+  function planGoal() {
+    const text = goalInput.value.trim();
+    if (!text) { goalInput.focus(); return; }
+    const q = findQuest(text);
+    const title = q ? q.title : text;
+    const name = q ? (q.name || q.title) : text;
+    const req = ++goalReq;
+    const goal = { title: title, name: name };
+    // loading goes up first: the handler may answer synchronously through updateGoalPlan()
+    goalPlan = { goal: goal, loading: true };
+    goalOpen = true;
+    paintGoal();
+    let res;
+    try { res = call('onPlanGoal', name, title); } catch (e) {
+      updateGoalPlan({ goal: goal, error: (e && e.message) || 'could not plan that quest' });
+      return;
+    }
+    if (res && typeof res.then === 'function') {
+      res.then(function (v) {
+        if (req === goalReq && v && typeof v === 'object') updateGoalPlan(v);
+      }, function (err) {
+        if (req === goalReq) updateGoalPlan({ goal: goal, error: String((err && err.message) || err || 'could not plan that quest') });
+      });
+    } else if (res && typeof res === 'object') {
+      updateGoalPlan(res);
+    }
+  }
+
   function renderTools() {
     const isTasks = tab === 'tasks';
     searchInput.placeholder = isTasks ? 'search area tasks…' : 'search quests…';
@@ -588,13 +983,28 @@ export function createHomeView(containerEl, handlers) {
       .map(function (x) { return x.q; });
   }
 
-  function questRow(q, st, queued) {
-    const row = h('div', 'q-row');
-    row.setAttribute('data-status', st);
-    const open = button('q-open', '', 'open ' + (q.name || q.title));
+  function rankText(q) {
     const rankKey = filters.sort === 'timeline' ? 'timelineRank' : filters.sort === 'optimal' ? 'optimalRank' : null;
     // the rank is a zero-based sort key; people count from 1
-    if (rankKey && typeof q[rankKey] === 'number' && isFinite(q[rankKey])) open.appendChild(h('span', 'q-rank mono', String(q[rankKey] + 1)));
+    return rankKey && typeof q[rankKey] === 'number' && isFinite(q[rankKey]) ? String(q[rankKey] + 1) : '';
+  }
+
+  // the cached row when nothing it shows has changed, a fresh one otherwise
+  function cachedRow(q, st, queued) {
+    const sig = [st, queued ? 1 : 0, rankText(q), q.name || '', q.meta || '', num(q.done), num(q.total)].join('\u0001');
+    const hit = rowCache[q.title];
+    if (hit && hit.sig === sig) return hit.el;
+    const el = questRow(q, st, queued);
+    rowCache[q.title] = { el: el, sig: sig };
+    return el;
+  }
+
+  function questRow(q, st, queued) {
+    const row = h('div', 'q-row quest-row');
+    row.setAttribute('data-status', st);
+    const open = button('q-open', '', 'open ' + (q.name || q.title));
+    const rank = rankText(q);
+    if (rank) open.appendChild(h('span', 'q-rank mono', rank));
     const main = h('span', 'q-main');
     main.appendChild(h('span', 'q-name', q.name || q.title));
     if (q.meta) main.appendChild(h('span', 'q-meta', q.meta));
@@ -618,19 +1028,37 @@ export function createHomeView(containerEl, handlers) {
 
     row.appendChild(open);
     row.appendChild(star);
+    prefetchOn(row, q.title);
     return row;
+  }
+
+  // lower-cased search text and status per quest, once per quest list
+  function questIndex() {
+    const list = quests();
+    if (indexRef === list && index.length === list.length) return index;
+    indexRef = list;
+    const seen = {};
+    index = list.map(function (q) {
+      seen[q.title] = true;
+      return { q: q, hay: ((q.name || '') + ' ' + q.title).toLowerCase(), st: questStatus(q) };
+    });
+    // rows of quests that left the list
+    Object.keys(rowCache).forEach(function (t) { if (!seen[t]) delete rowCache[t]; });
+    return index;
   }
 
   function renderQuests() {
     clear(questList);
     const needle = search.trim().toLowerCase();
     const all = quests();
+    const idx = questIndex();
     const queued = queuedSet();
     const shown = [];
-    all.forEach(function (q) {
-      const st = questStatus(q);
+    idx.forEach(function (x) {
+      const q = x.q;
+      const st = x.st;
+      if (needle && x.hay.indexOf(needle) === -1) return;
       const isQueued = !!(q.queued || queued[q.title]);
-      if (!matchesSearch((q.name || '') + ' ' + q.title, needle)) return;
       if (filters.hideDone && st === 'done') return;
       if (filters.eligibleOnly && !(st === 'ready' || st === 'started' || (q.canDo === true && st !== 'done'))) return;
       if (filters.inProgressOnly && st !== 'started') return;
@@ -650,7 +1078,7 @@ export function createHomeView(containerEl, handlers) {
     const frag = document.createDocumentFragment();
     order.forEach(function (q) {
       const x = byTitle[q.title];
-      frag.appendChild(questRow(q, x.st, x.queued));
+      frag.appendChild(cachedRow(q, x.st, x.queued));
     });
     questList.appendChild(frag);
 
@@ -847,8 +1275,13 @@ export function createHomeView(containerEl, handlers) {
       searchInput.value = search;
     }
     if (typeof model.rsn === 'string' && document.activeElement !== rsnInput) rsnInput.value = model.rsn;
+    // a new model may carry new statuses in the same array: re-index once here, not per keystroke
+    indexRef = null;
+    if (model.goalPlan !== undefined) goalPlan = model.goalPlan && typeof model.goalPlan === 'object' ? model.goalPlan : null;
     renderTabs();
     renderResume();
+    renderUpNext();
+    paintGoal();
     renderQueue();
     renderTools();
     renderList();
@@ -915,6 +1348,21 @@ export function createHomeView(containerEl, handlers) {
     renderTools();
   });
 
+  goalHead.addEventListener('click', function () {
+    goalOpen = !goalOpen;
+    paintGoal();
+    if (goalOpen) goalInput.focus();
+  });
+  goalGo.addEventListener('click', planGoal);
+  goalInput.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); planGoal(); }
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      if (goalInput.value) goalInput.value = '';
+      else goalInput.blur();
+    }
+  });
+
   // a settings sheet or item popup on top owns the keyboard
   function modalOpen() {
     const sheet = document.getElementById('settings-modal');
@@ -956,7 +1404,7 @@ export function createHomeView(containerEl, handlers) {
     if (destroyed) return;
     destroyed = true;
     document.removeEventListener('keydown', onSlashKey);
-    // the toast is the only thing here that runs a timer
+    if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null; }
     questBanner.hide();
   }
 
@@ -969,6 +1417,7 @@ export function createHomeView(containerEl, handlers) {
     setTab: function (t) { setLocalTab(t, false); },
     focusSearch: focusSearch,
     showManualRmImport: showManualRmImport,
+    updateGoalPlan: updateGoalPlan,
     showQuestSwitchBanner: questBanner.show,
     hideQuestSwitchBanner: questBanner.hide,
   };

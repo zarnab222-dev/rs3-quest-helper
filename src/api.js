@@ -65,6 +65,16 @@ export function createApiClient(baseUrl = '') {
       throw Error(msg);
     }
   }
+  async function lookup(route, field, names, opts) {
+    const fallback = { ok: false, [field]: {} };
+    if (!health || !Array.isArray(names) || !names.length) return fallback;
+    try {
+      const params = new URLSearchParams({ names: names.join('|') });
+      if (opts?.force) params.set('force', '1');
+      const value = await fetchWithTimeout(endpoint(route) + '?' + params, {}, 15000);
+      return value?.ok && value[field] && typeof value[field] === 'object' ? value : fallback;
+    } catch { return fallback; }
+  }
   async function fetchQuestIndex(opts) {
     const list = [];
     let cmcontinue;
@@ -189,6 +199,13 @@ export function createApiClient(baseUrl = '') {
     captureWindowFrame: () => bridgeCall('bridge/frame', {}, 6000),
     packWatchdog: envelope => bridgeCall('watchdog/pack', send('POST', { envelope }), 6000),
     fetchQuestReqs: (opts = {}) => bridgeCall('quest-reqs' + (opts.force ? '?force=1' : ''), {}, 15000),
+    resolveCoords: (names, opts) => lookup('coords', 'coords', names, opts),
+    fetchGePrices: (names, opts) => lookup('ge-prices', 'prices', names, opts),
+    prefetchGuides(titles) {
+      if (!health || !Array.isArray(titles)) return;
+      const guides = titles.filter(title => typeof title === 'string').slice(0, 5);
+      if (guides.length) void bridgeCall('prefetch', send('POST', { titles: guides }), 4000);
+    },
     async syncWikiSync(rsn, opts = {}) {
       rsn = String(rsn ?? '').trim();
       if (!rsn) return { ok: false, error: 'enter a RuneScape character name.' };

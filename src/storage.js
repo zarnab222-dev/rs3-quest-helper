@@ -1,4 +1,16 @@
-const KEY = 'rs3qh-bespoke-state-v2';
+// Core state (prefs, progress, queue, notes) is a few KB and written synchronously on
+// every change; wiki caches (up to 30 parsed guides) live under CACHE_KEY and are
+// written at most once per CACHE_DELAY_MS, so a step tick never re-serializes them.
+export const KEY = 'rs3qh-bespoke-state-v2';
+export const CACHE_KEY = 'rs3qh-bespoke-caches-v2';
+export const CACHE_DELAY_MS = 400;
+const dirtyCacheWriters = new Set();
+let pagehideHooked = false;
+function hookPagehide() {
+  if (pagehideHooked || typeof globalThis.addEventListener !== 'function') return;
+  pagehideHooked = true;
+  globalThis.addEventListener('pagehide', () => { for (const write of [...dirtyCacheWriters]) write(); });
+}
 const defaults = {
   rsn: '', hideDone: false, eligibleOnly: false, inProgressOnly: false, queuedOnly: false,
   sort: 'optimal', theme: 'dark', floors: 'us', overlayPos: 'tc', overlayBg: 'solid', overlayScale: 100,
@@ -124,10 +136,33 @@ export function describeProgressKeys(keys) {
   return parts.join(' and ');
 }
 
+// Union two cache maps entry by entry, keeping the newer timestamp.
+function mergeCaches(base, extra) {
+  const out = {};
+  for (const source of [base, extra]) {
+    if (!dict(source)) continue;
+    for (const [ns, entries] of Object.entries(source)) {
+      if (!safe(ns) || !dict(entries)) continue;
+      const target = bucket(out, ns);
+      for (const [key, hit] of Object.entries(entries)) {
+        if (safe(key) && (!owns(target, key) || (hit?.ts || 0) >= (target[key]?.ts || 0))) target[key] = hit;
+      }
+    }
+  }
+  trimGuides(out);
+  return out;
+}
+const hasEntries = value => dict(value) && Object.keys(value).length > 0;
+
 export function createStore(apiClient) {
   const local = read(KEY);
+  const storedCaches = read(CACHE_KEY);
   let state = dict(local) ? normalize(local) : migrate();
-  let timer, initPromise;
+  // Pre-split snapshots kept caches inline in KEY; fold them in so nothing is lost.
+  const inlineCaches = dict(local) && hasEntries(local.caches);
+  const migrateCaches = inlineCaches || (!dict(local) && hasEntries(state.caches));
+  if (dict(storedCaches)) state.caches = mergeCaches(storedCaches, migrateCaches ? state.caches : null);
+  let timer, initPromise, cacheTimer = null, cachesDirty = false, replaceCachesOnWrite = false;
   let serverLoaded = false;
   let saves = Promise.resolve();
   let removals = Array.isArray(local?.pendingSync?.removals) ? local.pendingSync.removals : [];
@@ -135,16 +170,56 @@ export function createStore(apiClient) {
   const writer = Math.random().toString(36).slice(2);
   const listeners = new Set();
   function persist() {
+    const { caches, ...core } = state;
     const localState = replacement || removals.length
-      ? { ...state, pendingSync: { writer, replace: !!replacement, removals } }
-      : state;
-    try { localStorage.setItem(KEY, JSON.stringify(localState)); }
+      ? { ...core, pendingSync: { writer, replace: !!replacement, removals } }
+      : core;
+    const text = JSON.stringify(localState);
+    try { localStorage.setItem(KEY, text); }
     catch {
       // Quota pressure from wiki caches must not displace quest progress.
-      try { localStorage.setItem(KEY, JSON.stringify({ ...localState, caches: {} })); } catch {}
+      try { localStorage.removeItem(CACHE_KEY); localStorage.setItem(KEY, text); markCaches(); } catch {}
     }
   }
+  function writeCaches() {
+    clearTimeout(cacheTimer);
+    cacheTimer = null;
+    dirtyCacheWriters.delete(writeCaches);
+    if (!cachesDirty) return true;
+    cachesDirty = false;
+    const replace = replaceCachesOnWrite;
+    replaceCachesOnWrite = false;
+    let toWrite = state.caches;
+    if (!replace) {
+      const disk = read(CACHE_KEY);
+      if (dict(disk)) {
+        toWrite = mergeCaches(disk, state.caches);
+        state.caches = toWrite;
+      }
+    }
+    try {
+      localStorage.setItem(CACHE_KEY, JSON.stringify(toWrite));
+      return true;
+    } catch {
+      /* caches are refetchable */
+      return false;
+    }
+  }
+  // Coalesce: the first dirtying change arms one timer; later ones ride it.
+  function markCaches() {
+    cachesDirty = true;
+    dirtyCacheWriters.add(writeCaches);
+    hookPagehide();
+    if (cacheTimer == null) cacheTimer = setTimeout(writeCaches, CACHE_DELAY_MS);
+  }
+  if (migrateCaches) {
+    cachesDirty = true;
+    const migrated = writeCaches();
+    // Only drop legacy inline caches from KEY once CACHE_KEY persisted cleanly.
+    if (inlineCaches && migrated) persist();
+  }
   function flush() {
+    writeCaches();
     if (timer == null) return saves;
     clearTimeout(timer);
     timer = null;
@@ -235,6 +310,11 @@ export function createStore(apiClient) {
     setItemChecked: (title,name,on) => mark(title,'items',[name.trim().toLowerCase()],on),
     clearQuestProgress(title) { delete state.progress[title]; removals.push([title]); changed(); },
     getQueue: () => [...state.queue],
+    setQueue(titles) {
+      if (!Array.isArray(titles)) return;
+      state.queue = [...new Set(titles.filter(safe))];
+      changed();
+    },
     toggleQueue(title) {
       if (!safe(title)) return false;
       const add = !state.queue.includes(title);
@@ -264,10 +344,10 @@ export function createStore(apiClient) {
       delete entries[key];
       entries[key] = { ts: Date.now(), val };
       if (ns === 'guides') trimGuides(state.caches);
-      persist();
+      markCaches();
       notify();
     },
-    clearCaches() { state.caches = {}; persist(); notify(); },
+    clearCaches() { state.caches = {}; replaceCachesOnWrite = true; cachesDirty = true; writeCaches(); notify(); },
     exportStateJson: () => JSON.stringify(state,null,2),
     importStateJson(jsonStr) {
       let value;
@@ -279,6 +359,8 @@ export function createStore(apiClient) {
       replacement = {};
       removals = [];
       state = normalize(value);
+      replaceCachesOnWrite = true;
+      markCaches();
       changed();
       return state;
     },

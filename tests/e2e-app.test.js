@@ -52,6 +52,9 @@ function fixtureFetch(input) {
   if (url.hostname === 'sync.runescape.wiki') {
     return Response.json({ username: 'Test Miner', timestamp: '2026-12-05T19:00:00Z', quests: {}, levels: {} });
   }
+  if (url.hostname === 'runescape.wiki' && url.searchParams.get('action') === 'bucket') {
+    return Response.json({ bucket: [] });
+  }
   unexpected.push(url.href);
   throw Error('unexpected upstream request: ' + url.href);
 }

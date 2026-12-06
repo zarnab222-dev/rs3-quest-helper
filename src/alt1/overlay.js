@@ -39,6 +39,7 @@ export function overlayCardPos(w, h, prefs = {}, alt1 = globalThis.alt1 || {}) {
 const gold = PALETTE.gold || "#f5b841", cyan = PALETTE.cyan || "#38bdf8", muted = PALETTE.muted || "#94a3b8";
 const cyanLight = PALETTE.cyanLight || "#67e8f9", base = PALETTE.base || "#0f1419";
 const main = "#f8fafc";
+const PROGRESS_FILL = "#38BDF8", PROGRESS_TRACK = "#1e293b";
 
 // Vision-read dialogue option, e.g. when UI scaling keeps DialogReader from boxing the button.
 export function visionOptionLabel(opt) {
@@ -116,11 +117,24 @@ export function renderOverlayCard(step,nextStep,doneCount,total,opts={}) {
 	panel(1,1,width-2,height-2,8);
 	ctx.fillStyle=prefs.overlayBg==="off"?"transparent":"rgba(15,20,25,1)";
 	ctx.fill();ctx.lineWidth=1.5;ctx.strokeStyle=gold;ctx.stroke();
+	// 3px progress bar inside the top border, inset past the 8px corner radius (no extra height).
+	const progress=Math.min(1,Math.max(0,doneCount/(total||1)));
+	ctx.fillStyle=PROGRESS_TRACK;ctx.fillRect(8,2,width-16,3);
+	if(progress>0){ctx.fillStyle=PROGRESS_FILL;ctx.fillRect(8,2,(width-16)*progress,3);}
+	const wdLive=!!tel.watchdogActive, wd=wdLive || !!tel.watchdogRunning;
 	ctx.font="700 13px 'Segoe UI', sans-serif";ctx.fillStyle=gold;
-	ctx.fillText(opts.questName||opts.guide?.name||"Quest helper",pad,22,225);
+	ctx.fillText(opts.questName||opts.guide?.name||"Quest helper",pad,22,wd?172:225);
+	if(wd) {
+		// Filled cyan pill + dark text when live, outlined when merely armed: luminance, not hue, separates them.
+		const label=wdLive?"WD LIVE":"WD",pillW=wdLive?56:30,pillX=244-pillW;
+		panel(pillX,9,pillW,17,6);
+		if(wdLive){ctx.fillStyle=PROGRESS_FILL;ctx.fill();}
+		ctx.strokeStyle=PROGRESS_FILL;ctx.stroke();
+		ctx.fillStyle=wdLive?base:PROGRESS_FILL;ctx.font="700 10px 'Segoe UI', sans-serif";
+		ctx.fillText(label,pillX+6,21,pillW-10);
+	}
+	ctx.font="700 13px 'Segoe UI', sans-serif";
 	ctx.fillStyle=main;ctx.fillText(doneCount+" / "+total,250,22,60);
-	ctx.fillStyle=muted;ctx.fillRect(250,27,57,2);
-	ctx.fillStyle=cyan;ctx.fillRect(250,27,57*Math.min(1,Math.max(0,doneCount/(total||1))),2);
 	const paused=tel.state==="paused" || !tel.running;
 	const vision=!paused && !!tel.visionActive;
 	const state=paused?"PAUSED":vision?"AUTO+VISION":tel.matchedOptionIdx>=0?"MATCHED ["+(tel.matchedOptionIdx+1)+"]":tel.auto?"AUTO • WATCHING":"WATCHING";

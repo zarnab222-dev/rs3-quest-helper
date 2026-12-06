@@ -2,7 +2,7 @@ import { applyProgressRemovals, mergeProgress } from '../src/storage.js';
 import { mergeQuestRequirements, parseQuestReqModule } from '../src/parser/tasks.js';
 import { createVisionBridgeService } from './bridge.mjs';
 import http from 'node:http';
-import { createReadStream, realpathSync } from 'node:fs';
+import { createReadStream, realpathSync, watch } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
@@ -14,7 +14,7 @@ const moduleFile = import.meta.url.startsWith('file:') ? fileURLToPath(import.me
 const root = moduleFile ? path.resolve(path.dirname(moduleFile), '..') : process.cwd();
 const week = 7 * 86400000;
 const wikiHeaders = { 'User-Agent': 'RS3QuestHelperBespoke/2.0 (local personal Alt1 companion)' };
-const wikiSyncHeaders = { 'User-Agent': 'RS3QuestHelperBespoke/2.2', Accept: 'application/json' };
+const wikiSyncHeaders = { 'User-Agent': 'RS3QuestHelperBespoke/3.0', Accept: 'application/json' };
 const wikiParams = 'action list cmtitle cmtype cmlimit cmcontinue page titles prop format redirects rvprop rvslots meta exintro explaintext pithumbsize piprop section'.split(' ');
 const actions = new Set('next back toggle_overlay toggle_assist toggle_auto toggle_map speak_step scan_backpack heartbeat'.split(' '));
 const types = {
@@ -33,6 +33,26 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const problem = (status, message) => Object.assign(new Error(message), { status });
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const defaultState = () => ({ version: 2, updatedAt: 0, prefs: {}, progress: {}, queue: [], notes: {}, lastQuest: null });
+
+function lookupNames(raw, separator, limit) {
+  const names = new Set();
+  for (const part of (raw || '').split(separator)) {
+    const name = part.trim().normalize('NFC');
+    if (!name) continue;
+    if (name.length > 80 || !safeKey(name) || /[\\\x00-\x1f\x7f]/u.test(name)) throw problem(400, 'invalid name');
+    names.add(name);
+    if (names.size === limit) break;
+  }
+  if (!names.size) throw problem(400, 'names required');
+  return [...names];
+}
+
+function coordinateNumber(value) {
+  const scalar = Array.isArray(value) ? value[0] : value;
+  if (typeof scalar !== 'number' && !(typeof scalar === 'string' && /^-?\d+$/.test(scalar))) return null;
+  const number = Number(scalar);
+  return Number.isSafeInteger(number) ? number : null;
+}
 
 async function atomic(file, data) {
   await fs.mkdir(path.dirname(file), { recursive: true });
@@ -112,6 +132,12 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
   const cache = path.join(dataDir, 'cache');
   const clients = new Set();
   const fills = new Map();
+  const hot = new Map();
+  const maxEntries = 128;
+  const watchers = new Map();
+  const prefetchQueue = new Set();
+  const runningGuides = new Set();
+  let clearing;
   let closing = false;
 
   function writeEvent(client, message) {
@@ -156,31 +182,158 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
     if (!response.ok) throw problem(response.status, 'upstream HTTP ' + response.status);
     return response;
   }
-  async function cached(ns, key, ttl, force, fill, allowStale) {
-    const file = path.join(cache, ns, hash(key) + '.json');
-    const old = await readJson(file).catch(() => null);
-    if (!force && old && Date.now() - old.fetchedAt < ttl) return { ...old, cached: true };
-    if (fills.has(file)) return fills.get(file);
-    const task = fillCache(file, old, fill, allowStale);
-    fills.set(file, task);
-    try { return await task; }
-    finally { fills.delete(file); }
+  function remember(file, entry) {
+    hot.delete(file);
+    hot.set(file, entry);
+    if (hot.size > maxEntries) hot.delete(hot.keys().next().value);
   }
-  async function fillCache(file, old, fill, allowStale) {
-    let value;
-    try { value = await fill(); }
-    catch (err) {
-      if (old && allowStale(err)) return { ...old, cached: true, error: err.message };
-      throw err.status ? err : problem(502, 'upstream unavailable');
+  function watchEdits(dir) {
+    if (watchers.has(dir) || closing) return;
+    // In-place disk edits can update fetchedAt. Deleting a backing file leaves a hot value usable.
+    try {
+      const watcher = watch(dir, { persistent: false }, (event, name) => {
+        if (event === 'change' && name) hot.delete(path.join(dir, name));
+      });
+      watcher.on('error', () => watcher.close());
+      watcher.on('close', () => { if (watchers.get(dir) === watcher) watchers.delete(dir); });
+      watchers.set(dir, watcher);
+    } catch { /* disk storage is optional */ }
+  }
+  async function loadEntries(ns, misses, ttl, force, load, allowStale) {
+    const dir = path.join(cache, ns);
+    const results = new Map();
+    const expired = [];
+    const old = await Promise.all(misses.map(({ file, prior }) => prior ?? readJson(file).catch(() => null)));
+    for (const [i, { key, file }] of misses.entries()) {
+      const entry = old[i];
+      if (!force && entry && Date.now() - entry.fetchedAt < ttl) {
+        remember(file, entry);
+        watchEdits(dir);
+        results.set(key, { ...entry, cached: true });
+      } else {
+        expired.push({ key, file, entry });
+      }
     }
-    const entry = { value, fetchedAt: Date.now() };
-    if (!value[uncachedBytes]) {
-      try {
-        await atomic(file, JSON.stringify(entry));
-        if (path.basename(path.dirname(file)) === 'tts') await trimSpeechCache(path.dirname(file));
-      } catch { /* cache storage is optional */ }
+    if (expired.length) {
+      let values;
+      try { values = await load(expired.map(({ key }) => key)); }
+      catch (err) {
+        for (const { key, entry } of expired) {
+          if (!entry || !allowStale(err)) throw err.status ? err : problem(502, 'upstream unavailable');
+          results.set(key, { ...entry, cached: true, error: err.message });
+        }
+        return results;
+      }
+      await Promise.all(expired.map(async ({ key, file }, i) => {
+        const entry = { value: values[i], fetchedAt: Date.now() };
+        if (!entry.value?.[uncachedBytes]) {
+          try {
+            await atomic(file, JSON.stringify(entry));
+            if (ns === 'tts') await trimSpeechCache(dir);
+            watchEdits(dir);
+          } catch { /* cache storage is optional */ }
+          remember(file, entry);
+        }
+        results.set(key, { ...entry, cached: false });
+      }));
     }
-    return { ...entry, cached: false };
+    return results;
+  }
+  async function cachedEntries(ns, keys, ttl, force, load, allowStale) {
+    if (clearing) await clearing;
+    const misses = [];
+    const entries = keys.map((key, index) => {
+      const file = path.join(cache, ns, hash(key) + '.json');
+      const prior = hot.get(file);
+      if (prior) {
+        hot.delete(file);
+        if (!force && Date.now() - prior.fetchedAt < ttl) {
+          hot.set(file, prior);
+          return { ...prior, cached: true };
+        }
+      }
+      if (fills.has(file)) {
+        const pending = fills.get(file);
+        if (!force) return pending;
+        return pending.then(entry => {
+          if (!entry.cached || entry.error) return entry;
+          return cached(ns, key, ttl, true, async () => (await load([key]))[0], allowStale);
+        });
+      }
+      misses.push({ key, file, prior, index });
+    });
+    if (misses.length) {
+      const batch = loadEntries(ns, misses, ttl, force, load, allowStale);
+      for (const { key, file, index } of misses) {
+        const task = batch.then(results => results.get(key)).finally(() => fills.delete(file));
+        fills.set(file, task);
+        entries[index] = task;
+      }
+    }
+    return Promise.all(entries);
+  }
+  async function cached(ns, key, ttl, force, fill, allowStale) {
+    return (await cachedEntries(ns, [key], ttl, force, async () => [await fill()], allowStale))[0];
+  }
+  function wikiPage(query, force) {
+    const params = new URLSearchParams();
+    for (const key of wikiParams) {
+      if (key === 'format') params.set(key, 'json');
+      else if (query.has(key)) params.set(key, query.get(key));
+    }
+    if (!['query','parse'].includes(params.get('action'))) throw problem(400, 'expected query or parse action');
+    return cached('wiki', params.toString(), week, force, async () => {
+      const data = await (await upstream('https://runescape.wiki/api.php?' + params, { headers: wikiHeaders })).json();
+      if (data.error) throw problem(400, data.error.info || 'wiki rejected query');
+      return data;
+    }, err => !err.status || err.status === 429 || err.status >= 500);
+  }
+  function drainPrefetch() {
+    while (!closing && runningGuides.size < 2 && prefetchQueue.size) {
+      const page = prefetchQueue.values().next().value;
+      prefetchQueue.delete(page);
+      runningGuides.add(page);
+      const params = new URLSearchParams({ action: 'parse', page, prop: 'wikitext', redirects: '1' });
+      wikiPage(params, false).catch(() => {}).finally(() => {
+        runningGuides.delete(page);
+        drainPrefetch();
+      });
+    }
+  }
+  async function fetchCoordinates(names) {
+    const fields = names.map(name => "'page_name','" + name.replaceAll("'", "\\'") + "'");
+    const where = fields.length === 1 ? fields[0] : 'bucket.Or(' + fields.map(f => '{' + f + '}').join(',') + ')';
+    const groups = new Map(names.map(name => [name.toLowerCase(), []]));
+    const prefix = "bucket('coordinates').select('page_name','title','x','y','plane').where(" + where + ').limit(100)';
+    for (let offset = 0; ; offset += 100) {
+      const query = prefix + (offset ? '.offset(' + offset + ')' : '') + '.run()';
+      const params = new URLSearchParams({ action: 'bucket', format: 'json', query });
+      const data = await (await upstream('https://runescape.wiki/api.php?' + params, { headers: wikiSyncHeaders })).json();
+      if (!Array.isArray(data?.bucket)) throw problem(502, 'unexpected coordinates response');
+      for (const row of data.bucket) {
+        const group = typeof row?.page_name === 'string' && groups.get(row.page_name.toLowerCase());
+        if (!group) continue;
+        const x = coordinateNumber(row.x), y = coordinateNumber(row.y), plane = coordinateNumber(row.plane);
+        if (x !== null && y !== null && plane !== null && plane >= 0 && plane <= 3) {
+          group.push({ x, y, plane, title: typeof row.title === 'string' ? row.title : '' });
+        }
+      }
+      if (data.bucket.length < 100) break;
+    }
+    return names.map(name => groups.get(name.toLowerCase()));
+  }
+  async function fetchPrices(names) {
+    const params = new URLSearchParams({ name: names.join('|') });
+    const data = await (await upstream('https://api.weirdgloop.org/exchange/history/rs/latest?' + params, { headers: wikiSyncHeaders })).json();
+    if (data?.error === 'Item(s) not found in the database') return names.map(() => null);
+    if (!record(data) || data.error || data.success === false) throw problem(502, 'unexpected GE response');
+    const items = new Map(Object.entries(data).map(([name, value]) => [name.toLowerCase(), value]));
+    return names.map(name => {
+      const item = items.get(name.toLowerCase());
+      if (item == null) return null;
+      if (!Number.isFinite(item.price)) throw problem(502, 'invalid GE price');
+      return { price: item.price, id: item.id ?? null, volume: item.volume ?? null, timestamp: item.timestamp ?? null };
+    });
   }
 
   const server = http.createServer(async (req, res) => {
@@ -208,7 +361,11 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
             const file = await fs.realpath(path.resolve(base, name));
             const rel = path.relative(base, file);
             if (rel.startsWith('..') || path.isAbsolute(rel)) throw problem(403, 'forbidden path');
-            if ((await fs.stat(file)).isFile()) return sendFile(res, file, types[path.extname(file)] || 'application/octet-stream', method === 'HEAD');
+            if ((await fs.stat(file)).isFile()) {
+              const hashed = dir === distDir && /^assets\/(?:[^/]+\/)*[^/]+-[\w-]{8}\.[\w.]+$/.test(name);
+              res.setHeader('Cache-Control', hashed ? 'public, max-age=31536000, immutable' : 'no-cache');
+              return sendFile(res, file, types[path.extname(file)] || 'application/octet-stream', method === 'HEAD');
+            }
           } catch (err) { if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err; }
         }
         throw problem(404, 'file not found');
@@ -216,7 +373,7 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
       res.setHeader('Vary', 'Origin');
       const origin = req.headers.origin;
       if (origin !== undefined) {
-        const allowed = (route.startsWith('/api/bridge/') || route.startsWith('/api/watchdog/'))
+        const allowed = (route.startsWith('/api/bridge/') || route.startsWith('/api/watchdog/') || route === '/api/prefetch')
           ? loopbackOrigin.test(origin)
           : origin === 'null' || (origin.startsWith('http://') && loopbackHost.test(origin.slice(7)));
         if (!allowed) throw problem(403, 'loopback origin required');
@@ -230,6 +387,7 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
         try { files = await fs.readdir(cache, { recursive: true, withFileTypes: true }); } catch (err) { if (err.code !== 'ENOENT') throw err; }
         return json(res, { ok: true, pid: process.pid, version: '2.2.0', uptimeSec: Math.floor((Date.now()-started)/1000), companion: true,
           ttsAvailable: Boolean(process.env.GEMINI_API_KEY), visionAvailable: bridge.isAvailable(), watchdogPackAvailable: true, wikiSyncAvailable: true,
+          coordsAvailable: true, gePricesAvailable: true, prefetchAvailable: true, apiVersion: 3,
           bridgeProtocol: 1, hotkeysConnected: lastHotkeyHeartbeat !== null && Date.now()-lastHotkeyHeartbeat < 60000,
           lastHotkeyHeartbeat, eventClients: clients.size, cacheEntries: files.filter(f => f.isFile() && f.name.endsWith('.json')).length, dataDir });
       }
@@ -240,17 +398,43 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
         return json(res, await task);
       }
       if (route === '/api/wiki' && method === 'GET') {
-        const params = new URLSearchParams();
-        for (const key of wikiParams) if (query.has(key)) params.set(key, query.get(key));
-        if (!['query','parse'].includes(params.get('action'))) throw problem(400, 'expected query or parse action');
-        params.set('format','json');
-        const result = await cached('wiki', params.toString(), week, force, async () => {
-          const data = await (await upstream('https://runescape.wiki/api.php?' + params, { headers: wikiHeaders })).json();
-          if (data.error) throw problem(400, data.error.info || 'wiki rejected query');
-          return data;
-        }, err => !err.status || err.status === 429 || err.status >= 500);
+        const result = await wikiPage(query, force);
         res.setHeader('X-Cache', result.error ? 'stale' : result.cached ? 'hit' : 'miss');
         return json(res, result.value);
+      }
+      if ((route === '/api/coords' || route === '/api/ge-prices') && method === 'GET') {
+        const coords = route === '/api/coords';
+        const names = lookupNames(query.get('names'), coords ? /[,|]/ : '|', coords ? 30 : 50);
+        const field = coords ? 'coords' : 'prices';
+        try {
+          const entries = await cachedEntries(coords ? 'coords' : 'ge', names, coords ? week : 3600000,
+            force, coords ? fetchCoordinates : fetchPrices, () => false);
+          const values = Object.fromEntries(names.map((name, i) => [name, entries[i].value]));
+          const cachedCount = entries.filter(entry => entry.cached).length;
+          return json(res, { ok: true, [field]: values, ...(coords && { cachedCount, fetchedCount: names.length - cachedCount }) });
+        } catch (err) { return json(res, { ok: false, [field]: {}, error: err.message }, 502); }
+      }
+      if (route === '/api/prefetch' && method === 'POST') {
+        const { titles } = await body(req, cleanJson, 16 * 1024);
+        if (!Array.isArray(titles)) throw problem(400, 'titles must be an array');
+        const unique = new Set();
+        for (const raw of titles) {
+          if (typeof raw !== 'string') throw problem(400, 'invalid quest guide title');
+          const page = raw.trim();
+          if (!page.endsWith('/Quick guide') || page.length <= 12 || page.length > 255 || /[\\\x00-\x1f]/.test(page)) {
+            throw problem(400, 'invalid quest guide title');
+          }
+          unique.add(page);
+          if (unique.size === 5) break;
+        }
+        let queued = 0;
+        for (const page of unique) {
+          if (prefetchQueue.has(page) || runningGuides.has(page) || prefetchQueue.size >= maxEntries) continue;
+          prefetchQueue.add(page);
+          queued++;
+        }
+        drainPrefetch();
+        return json(res, { ok: true, queued });
       }
       if (route === '/api/runemetrics' && method === 'GET') {
         const rsn = (query.get('rsn') || '').trim();
@@ -459,7 +643,16 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
         }
       }
       if (route === '/api/cache/clear' && method === 'POST') {
-        await fs.rm(cache, { recursive: true, force: true });
+        if (!clearing) {
+          prefetchQueue.clear();
+          clearing = Promise.allSettled(fills.values()).then(async () => {
+            for (const watcher of watchers.values()) watcher.close();
+            watchers.clear();
+            hot.clear();
+            await fs.rm(cache, { recursive: true, force: true });
+          }).finally(() => { clearing = undefined; });
+        }
+        await clearing;
         return json(res, { ok: true });
       }
       throw problem(404, 'unknown endpoint');
@@ -471,6 +664,8 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
   const close = server.close;
   server.close = function(callback) {
     closing = true;
+    prefetchQueue.clear();
+    for (const watcher of watchers.values()) watcher.close();
     for (const client of clients) client.destroy();
     return close.call(this, callback);
   };

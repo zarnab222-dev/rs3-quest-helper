@@ -31,6 +31,14 @@
  *                                      carries visionOn / visionAvailable
  *   onScanVisionNow()                  "↻ check now" in the auto-progress inspector: one frame, now
  *   onUndoAutoAdvance(decision)        "↶ undo" on the auto reason strip; falls back to onUndo()
+ *   onCopyWatchdogPack()               "⚡ watchdog 3d" in the quick kit (and the inspector)
+ *   onCopyBankQuery()                  "🏦 bank query" in the quick kit: copy a RuneQL / bank
+ *                                      search query for every missing item
+ *   onLoadGePrices()                   first open of "💰 ge list" (and its ↻). may return a promise
+ *                                      of / or a geShopping object; otherwise stream it with
+ *                                      updateGeShopping(). the copy handlers may return false (or a
+ *                                      promise of false) to show "copy failed"
+ *   onQueueNextQuest(title)            "★ queue" next to "start next quest" on the completion card
  *   itemPopupEl                        optional element (default: #item-popup)
  *
  * model (every field optional):
@@ -79,6 +87,13 @@
  *                    pills follow the assist telemetry
  *   the five bridge fields can also be streamed with updateBridgeState(state) — same keys,
  *   only the ones present change — without re-rendering the step list
+ *   watchdogSummary  { triggers?, coords?, inv? }   counts for the quick-kit watchdog tooltip
+ *   prepMissingCount number   the bank-query pill; default = prep items not yet ticked or seen
+ *   geShopping       { loading?, error?, rows?: [{ name, qty?, price? | unitPrice?, priceFormatted?,
+ *                      total? | lineTotal?, totalFormatted? }], total?, totalFormatted? } | null
+ *                    the inline ge list; stream it with updateGeShopping(geShopping)
+ *   nextQuest.queued true hides the completion card's "★ queue" button
+ *   the quick-kit bar shows on quest guides (not area tasks) when one of its handlers is wired
  *
  * Step  { key?, text, links?: [{ label, page }], done?, actionType? | type?, chat?, chatSteps?,
  *         teleports?: [string | { label }], fairyCodes?: [string], combatWarning?,
@@ -116,7 +131,14 @@
  *           showItemPopup(data), hideItemPopup(), scrollToCurrent(),
  *           openJumpBar(focusFilter?), closeJumpBar(),
  *           showQuestSwitchBanner(event, onSwitch, opts?), hideQuestSwitchBanner(),
- *           flushPendingNote(), destroy() }
+ *           flushPendingNote(), patchSteps(updates), updateGeShopping(geShopping), destroy() }
+ *
+ * patchSteps(updates)  fast tick path: [{ key | index, done }] (or { steps: [...], currentIndex? },
+ *                      or nothing to re-read model.isStepDone) re-paints only the step rows,
+ *                      section counts, header and hero that changed. falls back to a list rebuild
+ *                      when a section would open / close or the step filter is on. the overrides
+ *                      last until the next render()
+ * updateGeShopping(g)  paints the ge list in place; the step list is not touched
  *
  * flushPendingNote()   saves a note edit that is still waiting on its debounce, to the quest it
  *                      was typed on. call it before leaving the view; render() does it by itself
@@ -606,6 +628,19 @@ export function createGuideView(containerEl, handlers) {
   let reasonGone = '';
   // "↻ check now" was clicked and no bridge update has arrived since
   let scanPending = false;
+  // quick kit: the ge list's latest data, whether it is open / was asked for on this quest
+  let geState = null;
+  let geOpen = false;
+  let geRequested = false;
+  let bankCopied = false;
+  let wdCopied = false;
+  let kitFlashTimer = null;
+  // prep items not ticked or seen yet (the bank-query pill when the model has no count)
+  let prepMissing = 0;
+  // patchSteps(): done overrides until the next render(), and the rendered rows / sections
+  let doneOverride = {};
+  let cardEls = {};
+  let secEls = {};
 
   // ---- static skeleton --------------------------------------------------
   clear(containerEl);
@@ -731,6 +766,44 @@ export function createGuideView(containerEl, handlers) {
   reasonBar.appendChild(reasonText);
   reasonBar.appendChild(reasonMeta);
   reasonBar.appendChild(reasonUndo);
+
+  // 1-click quick kit under the hero: watchdog pack, bank query, ge list
+  const kitBar = h('div', 'quick-kit-bar hidden');
+  kitBar.setAttribute('role', 'toolbar');
+  kitBar.setAttribute('aria-label', 'quick kit');
+  function kitButton(cls, glyph, label, title) {
+    const b = button('btn btn-small kit-btn ' + cls, '', title);
+    b.appendChild(h('span', 'kit-glyph emoji', glyph));
+    b.appendChild(h('span', 'kit-label', label));
+    return b;
+  }
+  const kitWatchdog = kitButton('kit-watchdog', '⚡', 'watchdog 3d', '');
+  const kitWdState = h('span', 'kit-state hidden');
+  kitWatchdog.appendChild(kitWdState);
+  const kitBank = kitButton('kit-bank', '🏦', 'bank query', '');
+  const kitBankPill = h('span', 'kit-pill mono hidden');
+  kitBank.appendChild(kitBankPill);
+  const kitGe = kitButton('kit-ge', '💰', 'ge list', 'missing items with live ge prices and a grand total');
+  const kitGeCaret = h('span', 'kit-caret', '▾');
+  kitGe.appendChild(kitGeCaret);
+  kitGe.setAttribute('aria-expanded', 'false');
+  const kitFlash = h('span', 'kit-flash hidden');
+  kitFlash.setAttribute('role', 'status');
+  kitFlash.setAttribute('aria-live', 'polite');
+  kitBar.appendChild(kitWatchdog);
+  kitBar.appendChild(kitBank);
+  kitBar.appendChild(kitGe);
+  kitBar.appendChild(kitFlash);
+
+  const gePanel = h('div', 'ge-panel hidden');
+  const geHead = h('div', 'ge-head');
+  geHead.appendChild(h('span', 'ge-title', 'ge shopping list'));
+  const geRefresh = button('mini-btn ge-refresh', '↻', 'reload live ge prices');
+  geRefresh.setAttribute('aria-label', 'reload ge prices');
+  geHead.appendChild(geRefresh);
+  const geBody = h('div', 'ge-body');
+  gePanel.appendChild(geHead);
+  gePanel.appendChild(geBody);
 
   const statusEl = h('div', 'guide-status hidden');
 
@@ -917,6 +990,8 @@ export function createGuideView(containerEl, handlers) {
 
   containerEl.appendChild(head);
   containerEl.appendChild(hero);
+  containerEl.appendChild(kitBar);
+  containerEl.appendChild(gePanel);
   containerEl.appendChild(reasonBar);
   containerEl.appendChild(statusEl);
   containerEl.appendChild(scroll);
@@ -1368,6 +1443,15 @@ export function createGuideView(containerEl, handlers) {
         const go = button('btn btn-primary complete-next', '▶ start next quest: ' + (next.name || next.title), 'open the next quest in your queue');
         go.addEventListener('click', function () { call('onOpenNextQueued', next.title); });
         row.appendChild(go);
+        if (typeof on.onQueueNextQuest === 'function' && next.queued !== true) {
+          const q = button('btn complete-queue', '★ queue', 'pin ' + (next.name || next.title) + ' to your quest queue');
+          q.addEventListener('click', function () {
+            q.disabled = true;
+            q.textContent = '★ queued';
+            call('onQueueNextQuest', next.title);
+          });
+          row.appendChild(q);
+        }
       }
       const home = button('btn', '◀ quest list');
       home.addEventListener('click', function () { call('onBackHome'); });
@@ -1556,6 +1640,8 @@ export function createGuideView(containerEl, handlers) {
       if (it.checked || sc.state === 'ok') ready++;
       else if (sc.state === 'missing') missing++;
     });
+    prepMissing = need - ready;
+    paintKit();
     prepCount.classList.toggle('hidden', need === 0);
     prepCount.className = 'badge prep-count ' + (need && ready === need ? 'is-done' : missing ? 'is-bad' : 'is-muted') + (need === 0 ? ' hidden' : '');
     prepCount.textContent = need && ready === need ? '✓ ' + ready + '/' + need + ' ready' : missing ? '✕ ' + missing + ' missing · ' + ready + '/' + need : ready + '/' + need + ' ready';
@@ -1582,7 +1668,10 @@ export function createGuideView(containerEl, handlers) {
     const rewards = Array.isArray(model.rewards) ? model.rewards : [];
     const hasAny = items.length || reqs.length || rewards.length || model.claim;
     prep.classList.toggle('hidden', !hasAny);
-    if (!hasAny) return;
+    if (!hasAny) {
+      prepMissing = 0;
+      return;
+    }
 
     if (reqs.length) {
       const g = h('div', 'prep-group');
@@ -1808,7 +1897,8 @@ export function createGuideView(containerEl, handlers) {
     const step = entry.step;
     const isCur = curEntry === entry;
     const state = entry.done ? 'done' : isCur ? 'current' : 'todo';
-    const card = h('div', 'step');
+    const card = h('div', 'step step-card');
+    cardEls[entry.key] = card;
     card.setAttribute('data-state', state);
     card.setAttribute('data-key', entry.key);
     card.setAttribute('role', 'checkbox');
@@ -1909,10 +1999,27 @@ export function createGuideView(containerEl, handlers) {
     secSelect.value = '';
   }
 
+  // a section's counts and whether it is open; filtering opens every section
+  function sectionState(si, all) {
+    const doneCount = all.filter(function (e) { return e.done; }).length;
+    const complete = all.length > 0 && doneCount === all.length;
+    const hasCur = !!curEntry && curEntry.si === si;
+    const open = sectionOpen[si] !== undefined ? sectionOpen[si] : (!complete || hasCur);
+    return { doneCount: doneCount, complete: complete, hasCur: hasCur, open: open, total: all.length };
+  }
+
+  function entriesBySection() {
+    const out = {};
+    flat.forEach(function (e) { (out[e.si] = out[e.si] || []).push(e); });
+    return out;
+  }
+
   function renderSteps() {
     const keep = scroll.scrollTop;
     clear(stepsEl);
     upToPaint = {};
+    cardEls = {};
+    secEls = {};
     matchCount = 0;
     stepsEl.classList.toggle('hidden', !!model.compactMode);
     if (model.compactMode) {
@@ -1935,13 +2042,15 @@ export function createGuideView(containerEl, handlers) {
       const entries = bySection[si] || [];
       // the filter never hides the hero card, only rows and empty sections
       if (filtering && !entries.length) return;
-      const doneCount = all.filter(function (e) { return e.done; }).length;
-      const complete = all.length > 0 && doneCount === all.length;
-      const hasCur = !!curEntry && curEntry.si === si;
-      const open = filtering || (sectionOpen[si] !== undefined ? sectionOpen[si] : (!complete || hasCur));
+      const ss = sectionState(si, all);
+      const doneCount = ss.doneCount;
+      const complete = ss.complete;
+      const hasCur = ss.hasCur;
+      const open = filtering || ss.open;
       const block = h('section', 'sec' + (open ? ' open' : ''));
       block.setAttribute('data-state', complete ? 'done' : hasCur ? 'current' : 'todo');
       block.setAttribute('data-si', String(si));
+      secEls[si] = { block: block, frac: null };
       if (sec.title || sections.length > 1) {
         const headBtn = button('sec-head', '', filtering
           ? 'clear the filter to collapse sections'
@@ -1952,6 +2061,7 @@ export function createGuideView(containerEl, handlers) {
         if (filtering) headBtn.appendChild(h('span', 'sec-match mono', entries.length + (entries.length === 1 ? ' match' : ' matches')));
         const frac = h('span', 'sec-frac mono' + (complete ? ' is-done' : ''), (complete ? '✓ ' : '') + doneCount + '/' + all.length);
         headBtn.appendChild(frac);
+        secEls[si].frac = frac;
         headBtn.addEventListener('click', function () {
           if (filtering) return;
           sectionOpen[si] = !open;
@@ -2329,6 +2439,308 @@ export function createGuideView(containerEl, handlers) {
     paintReasonBar();
     paintInspector();
     paintVisionDock();
+    paintKit();
+  }
+
+  // ---- quick kit ----------------------------------------------------------
+  function wired(name) {
+    return typeof on[name] === 'function';
+  }
+
+  function geWired() {
+    return wired('onLoadGePrices') || !!geState;
+  }
+
+  function paintKit() {
+    const wdOn = wired('onCopyWatchdogPack');
+    const bankOn = wired('onCopyBankQuery');
+    const geOn = geWired();
+    const show = !model.isTasks && !!(model.title || model.name) && (wdOn || bankOn || geOn);
+    kitBar.classList.toggle('hidden', !show);
+    gePanel.classList.toggle('hidden', !(show && geOn && geOpen));
+    if (!show) return;
+
+    kitWatchdog.classList.toggle('hidden', !wdOn);
+    const wd = (bridge.bridgeStatus && bridge.bridgeStatus.watchdog) || {};
+    const wdState = wd.active ? 'live' : wd.running ? 'armed' : 'off';
+    kitWatchdog.setAttribute('data-state', wdState);
+    kitWdState.classList.toggle('hidden', wdState === 'off');
+    kitWdState.textContent = wdState === 'live' ? '● live' : wdState === 'armed' ? '✓ armed' : '';
+    const sum = model.watchdogSummary && typeof model.watchdogSummary === 'object' ? model.watchdogSummary : null;
+    const bits = [];
+    if (sum) {
+      if (sum.triggers !== undefined) bits.push(num(sum.triggers) + ' triggers');
+      if (sum.coords !== undefined) bits.push(num(sum.coords) + ' coords');
+      if (sum.inv !== undefined) bits.push(num(sum.inv) + ' inventory checks');
+    }
+    kitWatchdog.title = 'copy the Watchdog 3D trigger pack for this quest — paste in RS3 Watchdog → Import'
+      + (bits.length ? ' (' + bits.join(' · ') + ')' : '')
+      + (wdState === 'live' ? ' · watchdog is live' : wdState === 'armed' ? ' · watchdog is armed' : '');
+
+    kitBank.classList.toggle('hidden', !bankOn);
+    const missing = typeof model.prepMissingCount === 'number' && isFinite(model.prepMissingCount)
+      ? Math.max(0, Math.round(model.prepMissingCount)) : prepMissing;
+    kitBankPill.classList.toggle('hidden', !(missing > 0));
+    kitBankPill.textContent = missing > 0 ? String(missing) : '';
+    kitBank.title = missing > 0
+      ? 'copy a RuneQL bank search query for the ' + missing + ' missing item' + (missing === 1 ? '' : 's')
+      : 'copy a RuneQL bank search query for this quest’s items';
+    kitBank.setAttribute('aria-label', 'bank query' + (missing > 0 ? ', ' + missing + ' missing' : ''));
+
+    kitGe.classList.toggle('hidden', !geOn);
+    kitGe.classList.toggle('active', geOpen);
+    kitGe.setAttribute('aria-expanded', String(geOpen));
+    kitGeCaret.textContent = geOpen ? '▴' : '▾';
+    geRefresh.classList.toggle('hidden', !wired('onLoadGePrices'));
+
+    // "click blue" breadcrumb spotlight: only the ONE next setup step glows cyan.
+    const nextIsBank = bankOn && missing > 0 && !bankCopied;
+    const nextIsWd = !nextIsBank && wdOn && !wdCopied && wdState !== 'live';
+    kitBank.classList.toggle('is-next-click', nextIsBank);
+    kitBank.classList.toggle('is-step-done', bankCopied);
+    kitWatchdog.classList.toggle('is-next-click', nextIsWd);
+    kitWatchdog.classList.toggle('is-step-done', wdCopied || wdState === 'live');
+  }
+
+  function flashKit(ok, text) {
+    if (destroyed) return;
+    if (kitFlashTimer) clearTimeout(kitFlashTimer);
+    kitFlash.classList.remove('hidden');
+    kitFlash.setAttribute('data-state', ok ? 'ok' : 'bad');
+    kitFlash.textContent = (ok ? '✓ ' : '✕ ') + text;
+    kitFlashTimer = setTimeout(function () {
+      kitFlashTimer = null;
+      kitFlash.classList.add('hidden');
+    }, 3200);
+  }
+
+  // runs a copy handler; false (or a promise of false / a rejection) reads as a failure
+  function kitCopy(name, okText, onSuccess) {
+    const startQuest = questKey;
+    const finish = function (ok) {
+      if (destroyed || questKey !== startQuest) return;
+      if (ok && typeof onSuccess === 'function') onSuccess();
+      flashKit(ok, ok ? okText : 'copy failed');
+      paintKit();
+    };
+    let res;
+    try { res = call(name); } catch (e) { finish(false); return; }
+    if (res && typeof res.then === 'function') {
+      res.then(function (v) { finish(v !== false); }, function () { finish(false); });
+    } else {
+      finish(res !== false);
+    }
+  }
+
+  // 950 -> "950", 12,400 -> "12.4k", 3,250,000 -> "3.25m"
+  function fmtGp(v) {
+    if (v === null || v === undefined || v === '') return '?';
+    const n = Number(v);
+    if (!isFinite(n)) return '?';
+    const a = Math.abs(n);
+    function fix(x, d) { return String(Number(x.toFixed(d))); }
+    if (a >= 1e9) return fix(n / 1e9, 2) + 'b';
+    if (a >= 1e6) return fix(n / 1e6, a >= 1e8 ? 0 : a >= 1e7 ? 1 : 2) + 'm';
+    if (a >= 1e4) return fix(n / 1e3, a >= 1e5 ? 0 : 1) + 'k';
+    return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+
+  function geRowData(r) {
+    const qty = hasQty(r.qty) ? num(r.qty) : 1;
+    const unit = r.price !== undefined ? r.price : r.unitPrice;
+    const priced = unit !== null && unit !== undefined && unit !== '' && isFinite(Number(unit));
+    let line = r.total !== undefined ? r.total : r.lineTotal;
+    if ((line === undefined || line === null) && priced) line = Number(unit) * qty;
+    return { name: r.dose || r.name || r.item || '', qty: qty, unit: unit, priced: priced || !!r.priceFormatted, line: line, raw: r };
+  }
+
+  function paintGe() {
+    clear(geBody);
+    const g = geState || {};
+    const rows = (Array.isArray(g.rows) ? g.rows : []).filter(Boolean).map(geRowData);
+    gePanel.setAttribute('data-state', g.error ? 'error' : g.loading ? 'loading' : 'ready');
+    if (g.loading) geBody.appendChild(h('div', 'ge-status', rows.length ? '↻ refreshing live prices…' : '… loading live ge prices'));
+    if (g.error) {
+      const err = h('div', 'ge-status is-bad');
+      err.appendChild(h('span', 'ge-status-glyph', '✕'));
+      err.appendChild(document.createTextNode(' ' + g.error));
+      geBody.appendChild(err);
+    }
+    if (!rows.length) {
+      if (!g.loading && !g.error) {
+        geBody.appendChild(h('div', 'ge-status is-done', geState ? '✓ nothing missing — no ge shopping needed' : 'no prices loaded yet'));
+      }
+      return;
+    }
+    const cols = h('div', 'ge-row ge-cols');
+    ['item', 'qty', 'each', 'total'].forEach(function (c, i) { cols.appendChild(h('span', i ? 'ge-col-num' : 'ge-col', c)); });
+    geBody.appendChild(cols);
+    let sum = 0;
+    let unpriced = 0;
+    rows.forEach(function (r) {
+      const row = h('div', 'ge-row');
+      row.setAttribute('data-priced', String(r.priced));
+      const name = h('span', 'ge-name', r.name);
+      name.title = r.name;
+      row.appendChild(name);
+      row.appendChild(h('span', 'ge-qty mono', r.qty + '×'));
+      const unit = h('span', 'ge-unit mono', r.raw.priceFormatted || fmtGp(r.unit));
+      if (!r.priced) unit.title = 'no ge price — untradeable or unknown';
+      row.appendChild(unit);
+      row.appendChild(h('span', 'ge-line mono', r.raw.totalFormatted || fmtGp(r.line)));
+      if (r.priced && isFinite(Number(r.line))) sum += Number(r.line);
+      if (!r.priced) unpriced++;
+      geBody.appendChild(row);
+    });
+    const total = h('div', 'ge-total');
+    total.appendChild(h('span', 'ge-total-label', '💰 total'));
+    if (unpriced) total.appendChild(h('span', 'ge-total-note', '+ ' + unpriced + ' unpriced'));
+    const totalText = g.totalFormatted || fmtGp(g.total !== undefined && g.total !== null ? g.total : sum);
+    total.appendChild(h('span', 'ge-total-value mono', /\bgp$/i.test(totalText) ? totalText : totalText + ' gp'));
+    geBody.appendChild(total);
+  }
+
+  function loadGe() {
+    const forQuest = questKey;
+    const prevRows = geState && Array.isArray(geState.rows) ? geState.rows : undefined;
+    // loading goes up first: the handler may answer synchronously through updateGeShopping()
+    geState = { loading: true, rows: prevRows };
+    paintGe();
+    let res;
+    try { res = call('onLoadGePrices'); } catch (e) {
+      updateGeShopping({ error: (e && e.message) || 'could not load ge prices' });
+      return;
+    }
+    function stale() { return destroyed || questKey !== forQuest; }
+    if (res && typeof res.then === 'function') {
+      res.then(function (v) {
+        if (!stale() && v && typeof v === 'object') updateGeShopping(v);
+      }, function (err) {
+        if (!stale()) updateGeShopping({ error: String((err && err.message) || err || 'could not load ge prices') });
+      });
+    } else if (res && typeof res === 'object') {
+      updateGeShopping(res);
+    }
+  }
+
+  function updateGeShopping(next) {
+    if (destroyed) return;
+    geState = next && typeof next === 'object' ? next : null;
+    paintKit();
+    paintGe();
+  }
+
+  // ---- fast step patching ---------------------------------------------------
+  function entryByKey(key) {
+    for (let i = 0; i < flat.length; i++) if (flat[i].key === key) return flat[i];
+    return null;
+  }
+
+  function entryDone(e) {
+    return doneOverride[e.key] !== undefined ? doneOverride[e.key] : isStepDone(e.step);
+  }
+
+  function paintCardState(card, e) {
+    const state = e.done ? 'done' : curEntry === e ? 'current' : 'todo';
+    card.setAttribute('data-state', state);
+    card.setAttribute('aria-checked', String(e.done));
+    const box = card.firstChild;
+    if (box && box.classList && box.classList.contains('check')) {
+      box.setAttribute('data-state', state);
+      box.textContent = state === 'done' ? '✓' : state === 'current' ? '▶' : '';
+    }
+    for (let c = card.lastChild; c; c = c.previousSibling) {
+      if (c.classList && c.classList.contains('step-upto')) { card.removeChild(c); break; }
+    }
+    if (canCompleteUpTo && !e.done && e.undoneBefore > 0) card.appendChild(upToButton(e));
+  }
+
+  function patchSteps(updates) {
+    if (destroyed) return false;
+    let list = updates;
+    let nextIndex;
+    if (updates && !Array.isArray(updates) && typeof updates === 'object') {
+      nextIndex = updates.currentIndex;
+      if (Array.isArray(updates.steps)) list = updates.steps;
+      else if (updates.key !== undefined || updates.index !== undefined) list = [updates];
+      else list = [];
+    }
+    (Array.isArray(list) ? list : []).forEach(function (u) {
+      if (!u || u.done === undefined) return;
+      let e = null;
+      if (u.key !== undefined && u.key !== null) e = entryByKey(String(u.key));
+      else if (typeof u.index === 'number') e = flat[u.index] || null;
+      if (e) doneOverride[e.key] = !!u.done;
+    });
+    if (!flat.length) return false;
+
+    const prevCur = curEntry;
+    const before = flat.map(function (e) { return { done: e.done, ub: e.undoneBefore }; });
+    const groupedBefore = entriesBySection();
+    const openBefore = sections.map(function (s, si) { return sectionState(si, groupedBefore[si] || []).open; });
+
+    let undone = 0;
+    flat.forEach(function (e) {
+      e.done = entryDone(e);
+      e.undoneBefore = undone;
+      if (!e.done) undone++;
+    });
+    if (typeof nextIndex === 'number') {
+      curEntry = nextIndex >= 0 && nextIndex < flat.length ? flat[nextIndex] : null;
+    } else {
+      curEntry = null;
+      for (let i = 0; i < flat.length; i++) {
+        if (!flat[i].done) { curEntry = flat[i]; break; }
+      }
+    }
+    disarmUpTo();
+
+    const doneCount = flat.filter(function (e) { return e.done; }).length;
+    progFill.style.width = pct(doneCount, flat.length) + '%';
+    progLabel.textContent = doneCount + '/' + flat.length;
+    statusEl.classList.toggle('hidden', !model.status || !curEntry);
+    // one card: cheap, and its "next ▶" / back button follow any tick
+    renderHero();
+    paintBridge();
+
+    if (!model.compactMode) {
+      const grouped = entriesBySection();
+      const states = sections.map(function (s, si) { return sectionState(si, grouped[si] || []); });
+      const filtering = jumpShown() && filterTerms().length > 0;
+      const reshaped = filtering || states.some(function (s, si) { return s.open !== openBefore[si]; });
+      if (reshaped) {
+        scroll.scrollTop = renderSteps();
+      } else {
+        flat.forEach(function (e, i) {
+          const b = before[i];
+          const curChanged = (e === prevCur) !== (e === curEntry);
+          if (b.done === e.done && !curChanged && b.ub === e.undoneBefore) return;
+          const card = cardEls[e.key];
+          if (!card || !card.parentNode) return;
+          // the row's chips depend on done: rebuild that one row, re-mark the rest
+          if (b.done !== e.done) card.parentNode.replaceChild(stepCard(e, false), card);
+          else paintCardState(card, e);
+        });
+        states.forEach(function (s, si) {
+          const el = secEls[si];
+          if (!el) return;
+          el.block.setAttribute('data-state', s.complete ? 'done' : s.hasCur ? 'current' : 'todo');
+          if (el.frac) {
+            el.frac.className = 'sec-frac mono' + (s.complete ? ' is-done' : '');
+            el.frac.textContent = (s.complete ? '✓ ' : '') + s.doneCount + '/' + s.total;
+          }
+        });
+        renderSecSelect(grouped);
+        paintJump();
+      }
+      if (curEntry && curEntry.key !== lastScrolledKey) {
+        lastScrolledKey = curEntry.key;
+        scrollToCurrent(true);
+      } else if (!curEntry) {
+        lastScrolledKey = null;
+      }
+    }
+    return true;
   }
 
   function setMenu(open) {
@@ -2424,7 +2836,16 @@ export function createGuideView(containerEl, handlers) {
       bridge.lastAutoDecision = null;
       reasonGone = '';
       scanPending = false;
+      // the ge list belongs to the quest it was priced for
+      geState = null;
+      geOpen = false;
+      geRequested = false;
+      bankCopied = false;
+      wdCopied = false;
     }
+    // the model is the source of truth again
+    doneOverride = {};
+    if (model.geShopping !== undefined) geState = model.geShopping && typeof model.geShopping === 'object' ? model.geShopping : null;
     BRIDGE_KEYS.forEach(function (k) {
       if (model[k] !== undefined) bridge[k] = model[k];
     });
@@ -2495,6 +2916,8 @@ export function createGuideView(containerEl, handlers) {
       notes.open = false;
     }
     renderPrep();
+    paintKit();
+    if (geOpen) paintGe();
     renderNotes(newQuest);
     const keep = renderSteps();
 
@@ -2606,6 +3029,27 @@ export function createGuideView(containerEl, handlers) {
   watchdogPackBtn.addEventListener('click', function (e) {
     e.preventDefault();
     call('onCopyWatchdogPack');
+  });
+  kitWatchdog.addEventListener('click', function () {
+    kitCopy('onCopyWatchdogPack', 'copied — RS3 Watchdog → Import → Ctrl+V', function () { wdCopied = true; });
+  });
+  kitBank.addEventListener('click', function () {
+    kitCopy('onCopyBankQuery', 'copied — paste in RS3 bank search (Ctrl+V)', function () { bankCopied = true; });
+  });
+  kitGe.addEventListener('click', function () {
+    geOpen = !geOpen;
+    if (geOpen && !geRequested && wired('onLoadGePrices')) {
+      geRequested = true;
+      paintKit();
+      loadGe();
+      return;
+    }
+    paintKit();
+    if (geOpen) paintGe();
+  });
+  geRefresh.addEventListener('click', function () {
+    geRequested = true;
+    loadGe();
   });
   checkNowBtn.addEventListener('click', function (e) {
     e.preventDefault();
@@ -2781,6 +3225,7 @@ export function createGuideView(containerEl, handlers) {
     if (tickTimer) { clearTimeout(tickTimer); tickTimer = null; }
     if (upToTimer) { clearTimeout(upToTimer); upToTimer = null; }
     if (reasonTimer) { clearTimeout(reasonTimer); reasonTimer = null; }
+    if (kitFlashTimer) { clearTimeout(kitFlashTimer); kitFlashTimer = null; }
     upToArmedKey = null;
     completeArm.disarm();
     resetArm.disarm();
@@ -2804,6 +3249,8 @@ export function createGuideView(containerEl, handlers) {
     updateAssistTelemetry: updateAssistTelemetry,
     updateScanResults: updateScanResults,
     updateBridgeState: updateBridgeState,
+    updateGeShopping: updateGeShopping,
+    patchSteps: patchSteps,
     showItemPopup: showItemPopup,
     hideItemPopup: hideItemPopup,
     scrollToCurrent: function () { scrollToCurrent(true); },

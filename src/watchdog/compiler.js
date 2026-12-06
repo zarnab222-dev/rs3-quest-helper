@@ -15,9 +15,13 @@ import {
 
 export const WATCHDOG_SCHEMA_VERSION = 1;
 export const WATCHDOG_PLUGIN_VERSION = '1.0.0';
-export const DEFAULT_MAX_ALERTS = 48;
+export const DEFAULT_MAX_ALERTS = 42;
 export const DEFAULT_HOLD_SECONDS = 4;
 export const DEFAULT_LOCATION_RADIUS = 10;
+export const RESOLVED_LOCATION_RADIUS = 12;
+export const TOAST_HOLD_SECONDS = 3.5;
+// Electric cyan: high luminance against RS3's dark terrain, distinct for deutan vision.
+export const HUD_CYAN = Object.freeze({ r: 56, g: 189, b: 248, a: 255 });
 
 // Non-item wiki link pages we never want as inventory item triggers.
 const NON_ITEM_LINK = /\b(?:lodestone|teleport|fairy ring|spirit tree|glider|dungeon|cave|camp|city|town|village|island|desert|mountain|pyramid|castle|tower|temple|guild|bank|altar|shrine|river|forest|swamp|mine|stronghold|fortress|ruins|gate|door|chest|ladder|stairs|obelisk|prayer|protect from|magic|melee|ranged|necromancy|agility|thieving|slayer|firemaking|mining|smithing|cooking|crafting|herblore|farming|runecrafting|summoning|constitution|combat|quest|miniquest|achievement|relic|aura|curse|spellbook|ancient magicks|surge|dive|freedom|anticipation|devotion|resonance|escape|path|canifis|entrana|varrock|lumbridge|falador|ardougne|yanille|al kharid|pollnivneach|sophanam|burthorpe|taverley|catherby|seers|camelot|draynor|edgeville|rellekka|prifddinas)\b/i;
@@ -149,11 +153,78 @@ function extractQuotedChat(text) {
   return quotes;
 }
 
-export function extractWatchdogTriggers(flatSteps, questName = '') {
+function coordKey(name) {
+  return cleanName(String(name || '').replace(/_/g, ' ')).toLowerCase();
+}
+
+function toCoord(raw) {
+  const x = Number(raw && raw.x);
+  const y = Number(raw && (raw.y ?? raw.z));
+  const level = Number(raw && (raw.plane ?? raw.level ?? 0)) || 0;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || x < 100 || y < 100) return null;
+  return { x: Math.round(x), z: Math.round(y), level: Math.max(0, Math.min(3, Math.round(level))) };
+}
+
+function normalizeResolvedCoords(resolvedCoords) {
+  const out = new Map();
+  if (!resolvedCoords || typeof resolvedCoords !== 'object') return out;
+  for (const [page, list] of Object.entries(resolvedCoords)) {
+    const arr = Array.isArray(list) ? list : [list];
+    const coord = arr.map(toCoord).find(Boolean);
+    const key = coordKey(page);
+    if (coord && key && !out.has(key)) out.set(key, { coord });
+  }
+  return out;
+}
+
+// Per-step known coordinate: wiki {{Map}} first, else a resolved NPC/link page coordinate.
+export function resolveStepCoords(flatSteps, resolvedCoords) {
+  const steps = Array.isArray(flatSteps) ? flatSteps : [];
+  const lookup = normalizeResolvedCoords(resolvedCoords);
+  return steps.map(step => {
+    if (!step) return null;
+    for (const map of step.maps || []) {
+      const coord = toCoord(map);
+      if (coord) {
+        return {
+          coord,
+          source: map.resolved ? 'resolved' : 'map',
+          place: cleanName(map.caption || map.name || `${coord.x},${coord.z}`).slice(0, 32),
+        };
+      }
+    }
+    if (!lookup.size) return null;
+    const names = [
+      ...(Array.isArray(step.npcNames) ? step.npcNames : []),
+      ...((step.links || []).flatMap(l => [l && l.page, l && l.label])),
+    ];
+    for (const name of names) {
+      const hit = lookup.get(coordKey(name));
+      if (hit) return { coord: hit.coord, source: 'resolved', place: cleanName(name).slice(0, 32) };
+    }
+    return null;
+  });
+}
+
+const COMPLETION_KINDS = new Set([TRIGGER_KIND.ITEM_GAIN, TRIGGER_KIND.ITEM_LOSS, TRIGGER_KIND.CHAT]);
+
+// Native Watchdog toasts describe only the observed server event (never claim step
+// advancement before watchdogBridge verifies step order and quest state).
+function toastText(tr, _steps, ascii) {
+  const ok = ascii ? '' : '✓ ';
+  if (tr.stepIndex === QUEST_COMPLETE_STEP) return `${ok}Watchdog: Quest complete!`;
+  const detail = cleanName(tr.label || tr.name || 'event');
+  const text = `Watchdog: ${detail}`;
+  return text.length > 56 ? text.slice(0, 55).trimEnd() + (ascii ? '...' : '…') : text;
+}
+
+export function extractWatchdogTriggers(flatSteps, questName = '', opts = {}) {
   const triggers = [];
   const steps = Array.isArray(flatSteps) ? flatSteps : [];
   const seenKey = new Set();
   const questId = computeQuestPackId(questName);
+  const stepCoords = resolveStepCoords(steps, opts && opts.resolvedCoords);
+  const ascii = !!(opts && opts.toastAscii);
 
   function pushTrigger(tr) {
     if (tr.stepIndex < 0 || tr.stepIndex >= QUEST_COMPLETE_STEP) return;
@@ -200,7 +271,7 @@ export function extractWatchdogTriggers(flatSteps, questName = '') {
       });
     }
 
-    // 2. Map coordinates (exact server CoordGrid arrival)
+    // 2. Map coordinates (exact server CoordGrid arrival; hydrated resolved maps keep radius 12 & priority 2.5)
     for (const map of step.maps || []) {
       const x = Number(map && map.x);
       const y = Number(map && map.y);
@@ -208,16 +279,36 @@ export function extractWatchdogTriggers(flatSteps, questName = '') {
       if (!Number.isFinite(x) || !Number.isFinite(y) || x < 100 || y < 100) continue;
       const rx = Math.round(x), rz = Math.round(y), rl = Math.max(0, Math.min(3, Math.round(level)));
       const place = cleanName(map.caption || map.name || `${rx},${rz}`).slice(0, 32);
+      const isResolved = !!map.resolved;
       pushTrigger({
         stepIndex: i,
         kind: TRIGGER_KIND.LOCATION,
-        priority: 2,
+        priority: isResolved ? 2.5 : 2,
         name: `S${i + 1} @${place}`,
         label: `arrived at ${place}`,
         coord: { x: rx, z: rz, level: rl },
-        radius: DEFAULT_LOCATION_RADIUS,
+        radius: isResolved ? RESOLVED_LOCATION_RADIUS : DEFAULT_LOCATION_RADIUS,
         isTravelStep: PURE_TRAVEL_RE.test(text) && !step.chat,
+        resolved: isResolved,
         dedupeKey: `loc:${rx},${rz},${rl}`,
+      });
+    }
+
+    // 2b. Resolved NPC/link page coordinate for steps without a wiki {{Map}}.
+    const resolved = stepCoords[i];
+    if (resolved && resolved.source === 'resolved' && !(step.maps && step.maps.length)) {
+      const { x, z, level } = resolved.coord;
+      pushTrigger({
+        stepIndex: i,
+        kind: TRIGGER_KIND.LOCATION,
+        priority: 2.5,
+        name: `S${i + 1} @${resolved.place}`,
+        label: `arrived at ${resolved.place}`,
+        coord: { x, z, level },
+        radius: RESOLVED_LOCATION_RADIUS,
+        isTravelStep: PURE_TRAVEL_RE.test(text) && !step.chat,
+        resolved: true,
+        dedupeKey: `loc:${x},${z},${level}`,
       });
     }
 
@@ -300,6 +391,23 @@ export function extractWatchdogTriggers(flatSteps, questName = '') {
       needle: `completed ${cleanQuest}`,
       dedupeKey: `complete:${cleanQuest.toLowerCase()}`,
     });
+  }
+
+  // Annotate HUD hints: toast text + the next known objective coordinate after a completion.
+  for (const tr of triggers) {
+    tr.toastText = toastText(tr, steps, ascii);
+    const completes = tr.stepIndex !== QUEST_COMPLETE_STEP
+      && (COMPLETION_KINDS.has(tr.kind) || tr.kind === TRIGGER_KIND.LOCATION);
+    if (!completes) continue;
+    const own = tr.coord ? `${tr.coord.x},${tr.coord.z},${tr.coord.level}` : '';
+    for (let j = tr.stepIndex + 1; j < stepCoords.length && j < QUEST_COMPLETE_STEP; j++) {
+      const c = stepCoords[j] && stepCoords[j].coord;
+      if (c && `${c.x},${c.z},${c.level}` !== own) {
+        tr.nextCoord = { ...c };
+        tr.nextStepIndex = j;
+        break;
+      }
+    }
   }
 
   return triggers;
@@ -397,6 +505,27 @@ export function buildAlertGraph(trigger, opts = {}) {
   connect(execNodeId, execPin, beaconB, 'show');
   connect(execNodeId, execPin, beaconC, 'show');
 
+  if (opts.includeToasts !== false && trigger.toastText) {
+    const toast = addNode('action.toast', {
+      text: trigger.toastText,
+      color: { ...HUD_CYAN },
+      sticky: false,
+      hold: TOAST_HOLD_SECONDS,
+    }, beaconX + 240, 40, 'QH Toast');
+    connect(execNodeId, execPin, toast, 'show');
+  }
+
+  if (opts.includeShortestPath === true && trigger.nextCoord) {
+    // Opt-in only: live Mod.io Watchdog 6397965 ships shortest_path.lua commented out
+    // in main.lua:113, so emitting it on that build fails strict Export.Import.
+    const path = addNode('action.shortest_path', {
+      useCurrentLocation: true,
+      end: { ...trigger.nextCoord },
+      color: { ...HUD_CYAN },
+    }, beaconX + 240, 180, 'QH Path');
+    connect(execNodeId, execPin, path, 'setpath');
+  }
+
   return {
     graph: { version: 1, nodes, connections },
     layout,
@@ -406,7 +535,7 @@ export function buildAlertGraph(trigger, opts = {}) {
 export function compileWatchdogEnvelope(questName, flatSteps, opts = {}) {
   const maxAlerts = Math.max(1, Math.min(80, Number(opts.maxAlerts) || DEFAULT_MAX_ALERTS));
   const questId = computeQuestPackId(questName);
-  const allTriggers = extractWatchdogTriggers(flatSteps, questName);
+  const allTriggers = extractWatchdogTriggers(flatSteps, questName, opts);
 
   // Prioritize highest-signal triggers first (completion is priority 0 so it's always kept).
   const selected = allTriggers
@@ -440,7 +569,7 @@ export function compileWatchdogEnvelope(questName, flatSteps, opts = {}) {
     ],
   };
 
-  const counts = { total: selected.length, location: 0, itemGain: 0, itemLoss: 0, npcKill: 0, npcSpawn: 0, chat: 0 };
+  const counts = { total: selected.length, location: 0, itemGain: 0, itemLoss: 0, npcKill: 0, npcSpawn: 0, chat: 0, resolvedLocation: 0, toast: 0, shortestPath: 0 };
   for (const tr of selected) {
     if (tr.kind === TRIGGER_KIND.LOCATION) counts.location++;
     else if (tr.kind === TRIGGER_KIND.ITEM_GAIN) counts.itemGain++;
@@ -448,6 +577,13 @@ export function compileWatchdogEnvelope(questName, flatSteps, opts = {}) {
     else if (tr.kind === TRIGGER_KIND.NPC_KILL) counts.npcKill++;
     else if (tr.kind === TRIGGER_KIND.NPC_SPAWN) counts.npcSpawn++;
     else if (tr.kind === TRIGGER_KIND.CHAT) counts.chat++;
+    if (tr.resolved) counts.resolvedLocation++;
+  }
+  for (const child of children) {
+    for (const n of child.graph.nodes) {
+      if (n.type === 'action.toast') counts.toast++;
+      else if (n.type === 'action.shortest_path') counts.shortestPath++;
+    }
   }
 
   return { envelope, questId, triggers: selected, totalExtracted: allTriggers.length, counts };
