@@ -989,15 +989,27 @@ export async function bootApp(options = {}) {
   function collectCoordLookupNames(steps) {
     const out = [];
     const seen = new Set();
+    const push = (raw) => {
+      const clean = String(raw || '').trim();
+      if (clean.length < 3 || seen.has(clean.toLowerCase())) return;
+      seen.add(clean.toLowerCase());
+      out.push(clean);
+    };
     for (const s of steps || []) {
       if (!s || (Array.isArray(s.maps) && s.maps.length)) continue;
       for (const n of s.npcNames || []) {
-        const clean = String(n || '').trim();
-        if (clean.length >= 3 && !seen.has(clean.toLowerCase())) {
-          seen.add(clean.toLowerCase());
-          out.push(clean);
-          if (out.length >= 30) return out;
-        }
+        push(n);
+        if (out.length >= 30) return out;
+      }
+    }
+    // Second pass: resolve linked NPC/location pages on steps that still lack maps (e.g. "kill [[Sir Leye]]", "[[White Knights' Castle]]").
+    for (const s of steps || []) {
+      if (!s || (Array.isArray(s.maps) && s.maps.length)) continue;
+      for (const l of s.links || []) {
+        const page = String((l && l.page) || '').trim();
+        if (!page || /^[a-z]/.test(page)) continue;
+        push(page);
+        if (out.length >= 30) return out;
       }
     }
     return out;
@@ -1011,13 +1023,17 @@ export async function bootApp(options = {}) {
     const c = compileWatchdogEnvelope(guide.name || guide.title, flatSteps, {
       resolvedCoords: activeCoords,
       includeToasts: true,
+      includeObjectMarkers: true,
+      includeArmedAlert: true,
       includeShortestPath: false,
+      currentStepIndex: Math.max(0, currentStepIndex()),
       toastAscii: true,
     });
     watchdogSummary = {
       triggers: c.counts.total,
       coords: c.counts.location,
       inv: c.counts.itemGain + c.counts.itemLoss,
+      tiles: c.counts.objectMarker,
     };
   }
 
@@ -1072,7 +1088,10 @@ export async function bootApp(options = {}) {
     const compiled = compileWatchdogEnvelope(guide.name || guide.title, flatSteps, {
       resolvedCoords: activeCoords,
       includeToasts: true,
+      includeObjectMarkers: true,
+      includeArmedAlert: true,
       includeShortestPath: false,
+      currentStepIndex: Math.max(0, currentStepIndex()),
       toastAscii: true,
     });
     if (!compiled.triggers.length) {
@@ -1109,16 +1128,16 @@ export async function bootApp(options = {}) {
     if (isStale()) return false;
     const kb = (byteLen / 1024).toFixed(1);
     const coordCount = compiled.counts.location;
-    const pathBit = compiled.counts.shortestPath ? ` · ${compiled.counts.shortestPath} 3d paths` : '';
-    const summary = `${emittedCount} triggers (${coordCount} coords · ${compiled.counts.toast || 0} toasts${pathBit}) · ${kb} KB ${format.toUpperCase()}`;
+    const tileCount = compiled.counts.objectMarker || 0;
+    const summary = `${emittedCount} alerts (${coordCount} coords · ${tileCount} 3d tiles · ${compiled.counts.toast || 0} toasts) · ${kb} KB ${format.toUpperCase()}`;
     guideStatus = copied
-      ? `Watchdog pack copied (${summary}) — in RS3: Watchdog → Import → Ctrl+V.`
+      ? `Watchdog 3D pack copied (${summary}) — in RS3: Watchdog → Import → Ctrl+V → Import.`
       : `Watchdog pack built (${summary}), but clipboard copy failed.`;
     const prefs = store.getPrefs();
     if (copied && inAlt1() && prefs.autoOn && prefs.watchdogBridge !== false && !watchdogBridge.isRunning()) {
       watchdogBridge.start();
     }
-    overlay.flash(copied ? `⚡ Watchdog copied (${emittedCount})` : 'Watchdog copy failed', copied ? 'ok' : 'warn');
+    overlay.flash(copied ? `⚡ Watchdog 3D copied (${tileCount} tiles)` : 'Watchdog copy failed', copied ? 'ok' : 'warn');
     renderActiveView();
     return copied;
   }

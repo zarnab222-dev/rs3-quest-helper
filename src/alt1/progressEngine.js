@@ -16,11 +16,11 @@ export const JOURNAL_MIN_CONFIDENCE = 0.65;
 const PRONOUN = /^(?:him|her|them|it|his|its|himself|herself|themselves|someone|somebody|anyone|anybody|everyone|one|another|again|back|there|here|whoever|each|all|both|either)$/i;
 const GENERIC_LEAD = /^(?:any|a|an|one of|some|either|each|every|all)\b/i;
 // Anything after these words is what you do with the NPC, not their name.
-const NAME_TAIL = /\s+(?:with|for|about|again|and|to|who|whom|then|so|if|until|after|before|when|while|regarding|in|on|at|near|next to|by|outside|inside|east|west|north|south|from|using|via|once|or)\b.*$/i;
+const NAME_TAIL = /\s+(?:with|without|for|about|again|and|to|who|whom|then|so|if|until|after|before|when|while|regarding|in|on|at|near|next to|by|outside|inside|east|west|north|south|from|using|via|once|or)\b.*$/i;
 const NAME_PATTERNS = [
-	/\b(?:talk|speak|chat)\s+(?:again\s+)?(?:with|to)\s+(?:the\s+)?([^,.;:()!?]+)/gi,
-	/\breturn\s+to\s+(?:the\s+)?([^,.;:()!?]+)/gi,
-	/\b(?:give|hand|show|bring|take)\s+[^,.;:()]+?\s+to\s+(?:the\s+)?([^,.;:()!?]+)/gi
+	/\b(?:talk|speak|chat)\s+(?:again\s+)?(?:with|to)\s+(?:the\s+)?((?:(?:Mr|Mrs|Ms|Dr|St)\.\s*)?[^,.;:()!?]+)/gi,
+	/\breturn\s+to\s+(?:the\s+)?((?:(?:Mr|Mrs|Ms|Dr|St)\.\s*)?[^,.;:()!?]+)/gi,
+	/\b(?:give|hand|show|bring|take)\s+[^,.;:()]+?\s+to\s+(?:the\s+)?((?:(?:Mr|Mrs|Ms|Dr|St)\.\s*)?[^,.;:()!?]+)/gi
 ];
 
 // One candidate name -> clean NPC name, or "" for a pronoun/generic.

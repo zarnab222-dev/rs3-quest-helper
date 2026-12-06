@@ -174,6 +174,11 @@ export function resolveTemplates(text, floorMode = "us") {
 			// {{QuestIcon|X}} names a quest (Ironman pathway tables) —
 			// keep it as a clickable link, not dropped text.
 			out = args[0] ? LINK_OPEN + args[0] + "|" + (namedParam(parts, "txt") || args[1] || args[0]) + LINK_CLOSE : "";
+		} else if (name === "plink" || name === "plinkt" || name === "plinkp" || name === "ilink") {
+			// {{plink|Metal spade (head)|txt=metal spade}} — RS3 Wiki picture+link item template.
+			var pPage = args[0] || "";
+			var pLabel = namedParam(parts, "txt") || namedParam(parts, "text") || namedParam(parts, "alt") || args[1] || pPage;
+			out = pPage ? LINK_OPEN + pPage + "|" + pLabel + LINK_CLOSE : "";
 		} else if (name === "main" || name === "see also" || name === "further") {
 			var prefix = { main: "Main guide", "see also": "See also", further: "Further reading" }[name];
 			if (args.length) out = prefix + ": " + args.map(function (page) {

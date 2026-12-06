@@ -17,10 +17,13 @@ import { normName, parseQuickGuide } from '../src/parser/wikitext.js';
 const PINS = {
   'action.screen_marker': { in: ['show'] },
   'action.toast': { in: ['show', 'dismiss'] },
+  'action.object_marker': { in: ['show', 'dismiss'] },
   'action.shortest_path': { in: ['setpath', 'clearpath'] },
   'trigger.location': { out: ['Enter', 'Leave'] },
   'trigger.game_message': { out: ['out'] },
   'trigger.entity_spawn': { out: ['Spawned', 'Despawned'] },
+  'trigger.server_logic': { out: ['out'] },
+  'std.doonce': { in: ['in', 'reset'], out: ['out'] },
   'std.branch': { out: ['true', 'false'] },
 };
 
@@ -119,14 +122,55 @@ describe('v3 Watchdog compiler: resolved coords, toasts, shortest path', () => {
     expect(hLoc).toMatchObject({ radius: 12, priority: 2.5, resolved: true });
   });
 
-  it('opts out of toast/path nodes and caps alerts at the default 42', () => {
-    const { envelope } = compileWatchdogEnvelope('Desert Treasure', steps, { resolvedCoords, includeToasts: false, includeShortestPath: false });
+  it('opts out of toast/tile/path nodes and caps alerts at the default 42', () => {
+    const { envelope } = compileWatchdogEnvelope('Desert Treasure', steps, { resolvedCoords, includeToasts: false, includeObjectMarkers: false, includeShortestPath: false });
     for (const a of envelope.entries[0].children) {
-      expect(a.graph.nodes.some(n => n.type === 'action.toast' || n.type === 'action.shortest_path')).toBe(false);
+      expect(a.graph.nodes.some(n => n.type === 'action.toast' || n.type === 'action.object_marker' || n.type === 'action.shortest_path')).toBe(false);
     }
     const word = i => String.fromCharCode(97 + Math.floor(i / 26) % 26, 97 + (i % 26));
     const many = Array.from({ length: 120 }, (_, i) => step(`Open the chest to receive a Glyph ${word(i)}.`));
     expect(compileWatchdogEnvelope('Big Quest', many).envelope.entries[0].children).toHaveLength(42);
+  });
+
+  it('emits live 3D cyan object_marker tiles and a 1-shot Armed startup alert (server_logic -> std.doonce)', () => {
+    const { envelope, counts } = compileWatchdogEnvelope('Desert Treasure', steps, {
+      resolvedCoords,
+      includeArmedAlert: true,
+      currentStepIndex: 2,
+      toastAscii: true,
+    });
+    const alerts = envelope.entries[0].children;
+    const armed = alerts[0];
+    expect(armed.name).toBe('Armed: Desert Treasure');
+    assertValidGraph(armed);
+    expect(armed.graph.nodes.map(n => n.type)).toEqual(['trigger.server_logic', 'std.doonce', 'action.toast', 'action.object_marker']);
+    const startTile = armed.graph.nodes.find(n => n.type === 'action.object_marker');
+    // Respects currentStepIndex=2 -> highlights Ruantun (step 3) immediately on import!
+    expect(startTile.controls).toMatchObject({
+      object: { name: 'S3: Ruantun', coordGrid: { x: 3113, z: 9690, level: 0 } },
+      mode: { tile: true },
+      color: HUD_CYAN,
+      showLabel: true,
+      sticky: false,
+    });
+    expect(counts.objectMarker).toBeGreaterThanOrEqual(4);
+    expect(counts.shortestPath).toBe(0);
+  });
+
+  it('parses {{plink}} item templates and honorific / without-clause NPC names cleanly', () => {
+    const wt = [
+      '==Getting started==',
+      '* Talk to [[Sir Tiffy Cashien]] without any items equipped.',
+      '* Pick up the {{plink|metal spade}} on the table.',
+      '* Use the {{plink|Metal spade (head)|txt=metal spade}} on the door.',
+      '* Talk to Ms. Hynn Terprett.',
+    ].join('\n');
+    const parsed = parseQuickGuide(wt).sections.flatMap(s => s.steps);
+    expect(parsed[0].npcNames).toContain('Sir Tiffy Cashien');
+    expect(parsed[1].text).toBe('Pick up the metal spade on the table.');
+    expect(parsed[1].links).toContainEqual({ page: 'metal spade', label: 'metal spade' });
+    expect(parsed[2].text).toBe('Use the metal spade on the door.');
+    expect(parsed[3].npcNames).toContain('Ms. Hynn Terprett');
   });
 
   it('keeps the real 74-step Desert Treasure WD1 pack well under 9,999 bytes with 5x+ coord coverage', () => {

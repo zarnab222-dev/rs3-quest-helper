@@ -20,6 +20,8 @@ export const DEFAULT_HOLD_SECONDS = 4;
 export const DEFAULT_LOCATION_RADIUS = 10;
 export const RESOLVED_LOCATION_RADIUS = 12;
 export const TOAST_HOLD_SECONDS = 3.5;
+export const OBJECT_MARKER_HOLD_SECONDS = 90;
+export const ARMED_MARKER_HOLD_SECONDS = 120;
 // Electric cyan: high luminance against RS3's dark terrain, distinct for deutan vision.
 export const HUD_CYAN = Object.freeze({ r: 56, g: 189, b: 248, a: 255 });
 
@@ -393,18 +395,22 @@ export function extractWatchdogTriggers(flatSteps, questName = '', opts = {}) {
     });
   }
 
-  // Annotate HUD hints: toast text + the next known objective coordinate after a completion.
+  // Annotate HUD hints: toast text + the next known objective coordinate for 3D ground tiles.
   for (const tr of triggers) {
     tr.toastText = toastText(tr, steps, ascii);
-    const completes = tr.stepIndex !== QUEST_COMPLETE_STEP
-      && (COMPLETION_KINDS.has(tr.kind) || tr.kind === TRIGGER_KIND.LOCATION);
-    if (!completes) continue;
+    if (tr.stepIndex === QUEST_COMPLETE_STEP) continue;
+    const carriesNextTile = COMPLETION_KINDS.has(tr.kind)
+      || tr.kind === TRIGGER_KIND.LOCATION
+      || tr.kind === TRIGGER_KIND.NPC_SPAWN;
+    if (!carriesNextTile) continue;
     const own = tr.coord ? `${tr.coord.x},${tr.coord.z},${tr.coord.level}` : '';
     for (let j = tr.stepIndex + 1; j < stepCoords.length && j < QUEST_COMPLETE_STEP; j++) {
-      const c = stepCoords[j] && stepCoords[j].coord;
+      const hit = stepCoords[j];
+      const c = hit && hit.coord;
       if (c && `${c.x},${c.z},${c.level}` !== own) {
         tr.nextCoord = { ...c };
         tr.nextStepIndex = j;
+        tr.nextPlace = hit.place || `Step ${j + 1}`;
         break;
       }
     }
@@ -515,14 +521,33 @@ export function buildAlertGraph(trigger, opts = {}) {
     connect(execNodeId, execPin, toast, 'show');
   }
 
-  if (opts.includeShortestPath === true && trigger.nextCoord) {
+  if (opts.includeObjectMarkers !== false && trigger.nextCoord) {
+    // Live Watchdog 6397965 registers action.object_marker (main.lua:109), projecting a
+    // glowing 3D cyan ground tile + floating label onto the next step's target tile.
+    const label = `S${(trigger.nextStepIndex ?? trigger.stepIndex) + 1}: ${cleanName(trigger.nextPlace || 'Next')}`.slice(0, 34);
+    const tile = addNode('action.object_marker', {
+      object: {
+        name: label,
+        coordGrid: { ...trigger.nextCoord },
+      },
+      mode: { tile: true },
+      color: { ...HUD_CYAN },
+      width: 3,
+      showLabel: true,
+      sticky: false,
+      hold: Number(opts.objectMarkerHoldSeconds) || OBJECT_MARKER_HOLD_SECONDS,
+    }, beaconX + 240, 180, 'QH 3D Tile');
+    connect(execNodeId, execPin, tile, 'show');
+  }
+
+  if (opts.includeShortestPath === true && trigger.nextCoord && trigger.kind !== TRIGGER_KIND.NPC_SPAWN) {
     // Opt-in only: live Mod.io Watchdog 6397965 ships shortest_path.lua commented out
     // in main.lua:113, so emitting it on that build fails strict Export.Import.
     const path = addNode('action.shortest_path', {
       useCurrentLocation: true,
       end: { ...trigger.nextCoord },
       color: { ...HUD_CYAN },
-    }, beaconX + 240, 180, 'QH Path');
+    }, beaconX + 240, 320, 'QH Path');
     connect(execNodeId, execPin, path, 'setpath');
   }
 
@@ -532,8 +557,68 @@ export function buildAlertGraph(trigger, opts = {}) {
   };
 }
 
+// One-shot startup alert fired 0.6s after Watchdog Import via trigger.server_logic -> std.doonce.
+// Confirms the pack is live with a cyan toast and immediately lights up the current/first 3D tile.
+function buildArmedAlert(cleanQuest, triggerCount, tileCount, firstTarget, opts = {}) {
+  const nodes = [];
+  const connections = [];
+  const layout = [];
+  let nextId = 1;
+  const addNode = (type, controls, x, y, name) => {
+    const id = nextId++;
+    const node = { id, type, controls };
+    if (name) node.name = name;
+    nodes.push(node);
+    layout.push({ id, x, y });
+    return id;
+  };
+  const connect = (fromNode, fromPin, toNode, toPin) => {
+    connections.push({ fromNode, fromPin, toNode, toPin });
+  };
+
+  const tickId = addNode('trigger.server_logic', { interval: 1 }, 60, 120, 'QH Boot Tick');
+  const onceId = addNode('std.doonce', { startClosed: false }, 280, 120, 'QH Once');
+  connect(tickId, 'out', onceId, 'in');
+
+  const tileBit = tileCount > 0 ? ` (${tileCount} 3D tiles)` : '';
+  const toastId = addNode('action.toast', {
+    text: `Watchdog: ${cleanQuest} armed - ${triggerCount} triggers${tileBit}`.slice(0, 64),
+    color: { ...HUD_CYAN },
+    sticky: false,
+    hold: 4.5,
+  }, 520, 40, 'QH Armed Toast');
+  connect(onceId, 'out', toastId, 'show');
+
+  if (opts.includeObjectMarkers !== false && firstTarget && firstTarget.coord) {
+    const label = `S${firstTarget.stepIndex + 1}: ${cleanName(firstTarget.place || 'Start')}`.slice(0, 34);
+    const tileId = addNode('action.object_marker', {
+      object: {
+        name: label,
+        coordGrid: { ...firstTarget.coord },
+      },
+      mode: { tile: true },
+      color: { ...HUD_CYAN },
+      width: 3,
+      showLabel: true,
+      sticky: false,
+      hold: ARMED_MARKER_HOLD_SECONDS,
+    }, 520, 200, 'QH Start 3D Tile');
+    connect(onceId, 'out', tileId, 'show');
+  }
+
+  return {
+    kind: 'alert',
+    name: `Armed: ${cleanQuest.slice(0, 26)}`,
+    enabled: true,
+    graph: { version: 1, nodes, connections },
+    layout,
+  };
+}
+
 export function compileWatchdogEnvelope(questName, flatSteps, opts = {}) {
   const maxAlerts = Math.max(1, Math.min(80, Number(opts.maxAlerts) || DEFAULT_MAX_ALERTS));
+  const includeArmed = opts.includeArmedAlert === true;
+  const triggerBudget = includeArmed && maxAlerts > 1 ? maxAlerts - 1 : maxAlerts;
   const questId = computeQuestPackId(questName);
   const allTriggers = extractWatchdogTriggers(flatSteps, questName, opts);
 
@@ -541,7 +626,7 @@ export function compileWatchdogEnvelope(questName, flatSteps, opts = {}) {
   const selected = allTriggers
     .slice()
     .sort((a, b) => (a.priority - b.priority) || (a.stepIndex - b.stepIndex))
-    .slice(0, maxAlerts)
+    .slice(0, triggerBudget)
     .sort((a, b) => a.stepIndex - b.stepIndex);
 
   const children = selected.map(tr => {
@@ -556,6 +641,30 @@ export function compileWatchdogEnvelope(questName, flatSteps, opts = {}) {
   });
 
   const cleanQuest = cleanName(questName || 'Quest').replace(/\/Quick guide$/i, '');
+  if (includeArmed && children.length > 0) {
+    const steps = Array.isArray(flatSteps) ? flatSteps : [];
+    const stepCoords = resolveStepCoords(steps, opts && opts.resolvedCoords);
+    const startIdx = Math.max(0, Number(opts.currentStepIndex) || 0);
+    let firstTarget = null;
+    for (let i = startIdx; i < stepCoords.length; i++) {
+      if (stepCoords[i] && stepCoords[i].coord) {
+        firstTarget = { stepIndex: i, coord: stepCoords[i].coord, place: stepCoords[i].place };
+        break;
+      }
+    }
+    if (!firstTarget) {
+      for (let i = 0; i < stepCoords.length; i++) {
+        if (stepCoords[i] && stepCoords[i].coord) {
+          firstTarget = { stepIndex: i, coord: stepCoords[i].coord, place: stepCoords[i].place };
+          break;
+        }
+      }
+    }
+    const existingTiles = children.reduce((acc, c) => acc + c.graph.nodes.filter(n => n.type === 'action.object_marker').length, 0);
+    const totalTiles = existingTiles + (opts.includeObjectMarkers !== false && firstTarget ? 1 : 0);
+    children.unshift(buildArmedAlert(cleanQuest || 'Quest', selected.length, totalTiles, firstTarget, opts));
+  }
+
   const envelope = {
     schemaVersion: WATCHDOG_SCHEMA_VERSION,
     pluginVersion: WATCHDOG_PLUGIN_VERSION,
@@ -569,7 +678,7 @@ export function compileWatchdogEnvelope(questName, flatSteps, opts = {}) {
     ],
   };
 
-  const counts = { total: selected.length, location: 0, itemGain: 0, itemLoss: 0, npcKill: 0, npcSpawn: 0, chat: 0, resolvedLocation: 0, toast: 0, shortestPath: 0 };
+  const counts = { total: selected.length, alerts: children.length, location: 0, itemGain: 0, itemLoss: 0, npcKill: 0, npcSpawn: 0, chat: 0, resolvedLocation: 0, toast: 0, objectMarker: 0, shortestPath: 0 };
   for (const tr of selected) {
     if (tr.kind === TRIGGER_KIND.LOCATION) counts.location++;
     else if (tr.kind === TRIGGER_KIND.ITEM_GAIN) counts.itemGain++;
@@ -582,6 +691,7 @@ export function compileWatchdogEnvelope(questName, flatSteps, opts = {}) {
   for (const child of children) {
     for (const n of child.graph.nodes) {
       if (n.type === 'action.toast') counts.toast++;
+      else if (n.type === 'action.object_marker') counts.objectMarker++;
       else if (n.type === 'action.shortest_path') counts.shortestPath++;
     }
   }
