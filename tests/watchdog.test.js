@@ -28,6 +28,7 @@ import {
   resolveWatchdogDecision,
 } from '../src/alt1/watchdogBridge.js';
 import { parseQuickGuide } from '../src/parser/wikitext.js';
+import { computeQuestEligibility, mergeQuestRequirements, parseQuestReqModule } from '../src/parser/tasks.js';
 import { createVisionBridgeService } from '../server/bridge.mjs';
 import { createServer } from '../server/index.mjs';
 
@@ -462,5 +463,33 @@ describe('Vision bridge 429 Retry-After & server Watchdog/WikiSync guards', () =
       await new Promise(r => server.close(r));
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('computes accurate can-do-now eligibility from WikiSync statuses + levels + wiki quest reqs', () => {
+    const lua = [
+      'local quests = {',
+      '\t["Cook\'s Assistant"] = {},',
+      '\t["Waterfall Quest"] = {},',
+      '\t["Desert Treasure"] = {"Waterfall Quest", "The Dig Site", "Misc:Ability to enter [[Morytania]]"},',
+      '\t["Plague\'s End"] = {"Desert Treasure"},',
+      '\t["Follows:City of Senntisten"] = {"Desert Treasure"},',
+      '}',
+    ].join('\n');
+    const parsed = parseQuestReqModule(lua);
+    expect(parsed['follows city of senntisten']).toBeUndefined();
+    const merged = mergeQuestRequirements(parsed, [
+      { page_name: 'Desert Treasure', requirement_skill_level: ['Firemaking:50', 'Magic:50'] },
+      { page_name: "Plague's End", requirement_skill_level: ['Agility:75'] },
+    ]);
+    const elig = computeQuestEligibility(
+      merged,
+      { 'cooks assistant': 'COMPLETED', 'waterfall quest': 'COMPLETED', 'the dig site': 'COMPLETED', 'desert treasure': 'NOT_STARTED', 'plagues end': 'NOT_STARTED' },
+      { firemaking: 60, magic: 70, agility: 60 },
+      ["Cook's Assistant", 'Waterfall Quest', 'Desert Treasure', "Plague's End", 'Imp Catcher'],
+    );
+    expect(elig['cooks assistant']).toBe(false); // already completed
+    expect(elig['desert treasure']).toBe(true);  // prereqs + skills met!
+    expect(elig['plagues end']).toBe(false);     // missing Desert Treasure + Agility 75
+    expect(elig['imp catcher']).toBe(true);      // no prereqs -> ready!
   });
 });

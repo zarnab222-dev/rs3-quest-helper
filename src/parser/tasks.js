@@ -294,8 +294,13 @@ export function reqState(req, levels, statuses, rmQuestPoints) {
 	}
 	if (req.skill === "quest points" && typeof rmQuestPoints === "number") return rmQuestPoints >= req.level ? "met" : "unmet";
 	if (req.skill) {
-		if (!levels || typeof levels[req.skill] !== "number") return "unknown";
-		return levels[req.skill] >= req.level ? "met" : "unmet";
+		if (!levels) return "unknown";
+		var lvl = typeof levels[req.skill] === "number" ? levels[req.skill]
+			: typeof levels[req.skill.toLowerCase()] === "number" ? levels[req.skill.toLowerCase()]
+			: typeof levels[req.skill.charAt(0).toUpperCase() + req.skill.slice(1).toLowerCase()] === "number"
+				? levels[req.skill.charAt(0).toUpperCase() + req.skill.slice(1).toLowerCase()] : undefined;
+		if (typeof lvl !== "number") return "unknown";
+		return lvl >= req.level ? "met" : "unmet";
 	}
 	if (req.quest) {
 		if (!statuses) return "unknown";
@@ -382,4 +387,125 @@ export function parseRmLevels(text) {
 		: +((/"combatlevel"\s*:\s*(\d+)/.exec(String(text)) || [])[1] || 0);
 	if (any && combat) levels["combat level"] = combat;
 	return any ? levels : null;
+}
+
+// Parse RuneScape Wiki's Module:Questreq/data Lua table into { [normQuest]: { quests: string[], partial: string[] } }.
+export function parseQuestReqModule(luaText) {
+	var out = Object.create(null);
+	var lines = String(luaText || "").split(/\r?\n/);
+	for (var i = 0; i < lines.length; i++) {
+		var m = /^\s*\["((?:\\.|[^"\\])+)"\]\s*=\s*\{(.*)\}\s*,?\s*$/.exec(lines[i]);
+		if (!m) continue;
+		var rawKey = m[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+		if (/^Follows:/i.test(rawKey)) continue;
+		var key = normName(rawKey);
+		if (!key) continue;
+		var quests = [], partial = [];
+		var body = m[2];
+		var itemRe = /"((?:\\.|[^"\\])*)"/g, im;
+		while ((im = itemRe.exec(body))) {
+			var raw = im[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+			if (!raw || /^Misc:/i.test(raw) || /^Follows:/i.test(raw)) continue;
+			if (/^Partial:/i.test(raw)) {
+				var pn = normName(raw.slice(8));
+				if (pn) partial.push(pn);
+			} else if (/^Full:/i.test(raw)) {
+				var fn = normName(raw.slice(5));
+				if (fn) quests.push(fn);
+			} else {
+				var qn = normName(raw);
+				if (qn) quests.push(qn);
+			}
+		}
+		out[key] = { quests: quests, partial: partial };
+	}
+	return out;
+}
+
+// Merge Module:Questreq/data prerequisite quests with Bucket:Quest skill requirements.
+export function mergeQuestRequirements(reqMap, bucketRows) {
+	var merged = Object.create(null);
+	var ensure = function (key) {
+		if (!merged[key]) merged[key] = { quests: [], partial: [], skills: [] };
+		return merged[key];
+	};
+	for (var k in (reqMap || {})) {
+		if (!Object.prototype.hasOwnProperty.call(reqMap, k)) continue;
+		var entry = ensure(k);
+		entry.quests = (reqMap[k].quests || []).slice();
+		entry.partial = (reqMap[k].partial || []).slice();
+	}
+	(Array.isArray(bucketRows) ? bucketRows : []).forEach(function (row) {
+		var key = normName(row && row.page_name);
+		if (!key) return;
+		var entry = ensure(key);
+		var skills = [];
+		(Array.isArray(row.requirement_skill_level) ? row.requirement_skill_level : []).forEach(function (pair) {
+			var parts = String(pair || "").split(":");
+			if (parts.length < 2) return;
+			var skill = parts[0].trim().toLowerCase();
+			var lvl = parseInt(parts[1], 10);
+			if (skill && Number.isFinite(lvl) && lvl > 1) skills.push([skill, lvl]);
+		});
+		entry.skills = skills;
+	});
+	return merged;
+}
+
+function lookupSkillLevel(levels, skillLower) {
+	if (!levels || typeof levels !== "object") return null;
+	if (typeof levels[skillLower] === "number") return levels[skillLower];
+	var titled = skillLower.charAt(0).toUpperCase() + skillLower.slice(1);
+	if (typeof levels[titled] === "number") return levels[titled];
+	if (skillLower === "constitution" || skillLower === "hitpoints") {
+		if (typeof levels.constitution === "number") return levels.constitution;
+		if (typeof levels.Constitution === "number") return levels.Constitution;
+		if (typeof levels.hitpoints === "number") return levels.hitpoints;
+		if (typeof levels.Hitpoints === "number") return levels.Hitpoints;
+	}
+	return null;
+}
+
+// Compute RuneMetrics-equivalent per-quest eligibility { [normName]: boolean } from
+// live WikiSync quest states + skill levels + wiki quest requirement graph.
+export function computeQuestEligibility(questReqs, statuses, levels, questNames) {
+	if (!statuses || typeof statuses !== "object") return null;
+	var reqs = questReqs && typeof questReqs === "object" ? questReqs : {};
+	var eligible = Object.create(null);
+	var keys = new Set(Object.keys(reqs));
+	Object.keys(statuses).forEach(function (k) { keys.add(k); });
+	(Array.isArray(questNames) ? questNames : []).forEach(function (name) {
+		var nk = normName(name);
+		if (nk) keys.add(nk);
+	});
+	var hasLevels = !!(levels && Object.keys(levels).length > 0);
+	var hasReqs = Object.keys(reqs).length > 0;
+	if (!hasReqs) return null;
+
+	keys.forEach(function (nk) {
+		var st = statuses[nk];
+		if (st === "COMPLETED") { eligible[nk] = false; return; }
+		if (st === "STARTED") { eligible[nk] = true; return; }
+		var r = reqs[nk];
+		if (!r) { eligible[nk] = true; return; }
+		// Check required quests (must be COMPLETED)
+		for (var i = 0; i < (r.quests || []).length; i++) {
+			if (statuses[r.quests[i]] !== "COMPLETED") { eligible[nk] = false; return; }
+		}
+		// Check partial quests (STARTED or COMPLETED)
+		for (var j = 0; j < (r.partial || []).length; j++) {
+			var pst = statuses[r.partial[j]];
+			if (pst !== "STARTED" && pst !== "COMPLETED") { eligible[nk] = false; return; }
+		}
+		// Check skill levels
+		if (hasLevels) {
+			for (var s = 0; s < (r.skills || []).length; s++) {
+				var pair = r.skills[s];
+				var have = lookupSkillLevel(levels, pair[0]);
+				if (typeof have === "number" && have < pair[1]) { eligible[nk] = false; return; }
+			}
+		}
+		eligible[nk] = true;
+	});
+	return eligible;
 }

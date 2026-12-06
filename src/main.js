@@ -29,6 +29,7 @@ import {
 import {
   TASK_AREAS,
   canDoNow,
+  computeQuestEligibility,
   parseRmLevels,
   parseRmPayload,
   parseTaskSet,
@@ -128,6 +129,7 @@ export async function bootApp(options = {}) {
   let questIndex = [];
   let optimalRank = null;
   let timelineRank = null;
+  let questReqs = null;
   let rmStatuses = null;
   let rmEligible = null;
   let rmLevels = null;
@@ -1304,6 +1306,34 @@ export async function bootApp(options = {}) {
     }, 30000);
   }
 
+  async function ensureQuestReqs(force = false) {
+    if (!force && questReqs) return questReqs;
+    if (!force) {
+      const cached = store.getCache('orders', 'quest-reqs', ORDER_TTL_MS);
+      if (cached && Object.keys(cached).length) {
+        questReqs = cached;
+        return questReqs;
+      }
+    }
+    try {
+      const res = await api.fetchQuestReqs({ force });
+      if (res && res.ok && res.reqs && Object.keys(res.reqs).length) {
+        questReqs = res.reqs;
+        store.setCache('orders', 'quest-reqs', questReqs);
+        return questReqs;
+      }
+    } catch { /* ignore */ }
+    return questReqs;
+  }
+
+  function recomputeEligibilityFromWikiSync() {
+    if (!rmStatuses || !questReqs) return false;
+    const computed = computeQuestEligibility(questReqs, rmStatuses, rmLevels, questIndex.map((q) => q.name));
+    if (!computed) return false;
+    rmEligible = computed;
+    return true;
+  }
+
   // --- Data loaders ---
 
   async function syncRuneMetrics(rsn, force = false) {
@@ -1320,9 +1350,20 @@ export async function bootApp(options = {}) {
         rmLevels = cached.levels || null;
         syncState = { state: 'ok', message: `synced ${name} (cached)` };
         renderActiveView();
-        // Refresh live WikiSync quietly on top of cached RuneMetrics so in-progress/completed stay fresh.
-        api.syncWikiSync(name, { force: false }).then((ws) => {
-          if (applyWikiSyncData(ws, false, name)) renderActiveView();
+        // Refresh live WikiSync quietly and fill eligibility from wiki quest requirements if missing.
+        api.syncWikiSync(name, { force: false }).then(async (ws) => {
+          const updated = applyWikiSyncData(ws, false, name);
+          let eligUpdated = false;
+          if (!rmEligible && ws && ws.ok && ws.quests && Object.keys(ws.quests).length) {
+            await ensureQuestReqs(false);
+            eligUpdated = recomputeEligibilityFromWikiSync();
+            if (eligUpdated) {
+              store.setCache('runemetrics', name.toLowerCase(), {
+                statuses: rmStatuses, eligible: rmEligible, questPoints: rmQuestPoints, levels: rmLevels,
+              });
+            }
+          }
+          if (updated || eligUpdated) renderActiveView();
         }).catch(() => {});
         return;
       }
@@ -1341,6 +1382,8 @@ export async function bootApp(options = {}) {
       rmQuestPoints = null;
       rmLevels = Object.create(null);
       applyWikiSyncData(ws, false, name);
+      await ensureQuestReqs(false);
+      recomputeEligibilityFromWikiSync();
       store.setCache('runemetrics', name.toLowerCase(), {
         statuses: rmStatuses,
         eligible: rmEligible,
@@ -1348,8 +1391,9 @@ export async function bootApp(options = {}) {
         levels: rmLevels,
       });
       const doneCount = Object.values(rmStatuses).filter((s) => s === 'COMPLETED').length;
+      const readyCount = rmEligible ? Object.keys(rmEligible).filter((k) => rmEligible[k] && rmStatuses[k] !== 'COMPLETED' && rmStatuses[k] !== 'STARTED').length : 0;
       const activeCount = Array.isArray(ws.inProgress) ? ws.inProgress.length : 0;
-      syncState = { state: 'ok', message: `${name} · wikisync (${doneCount} done · ${activeCount} active)` };
+      syncState = { state: 'ok', message: `${name} · wikisync (${doneCount} done · ${activeCount} active${readyCount ? ` · ${readyCount} ready` : ''})` };
       homeView.showManualRmImport(false, name);
       renderActiveView();
       return;

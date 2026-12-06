@@ -1,4 +1,5 @@
 import { applyProgressRemovals, mergeProgress } from '../src/storage.js';
+import { mergeQuestRequirements, parseQuestReqModule } from '../src/parser/tasks.js';
 import { createVisionBridgeService } from './bridge.mjs';
 import http from 'node:http';
 import { createReadStream, realpathSync } from 'node:fs';
@@ -433,6 +434,28 @@ export function createServer({ dataDir = path.join(root, 'data'), distDir = path
           return json(res, { ok: true, rsn, ...value, ...metadata });
         } catch (err) {
           return json(res, { ok: false, rsn, cached: false, quests: null, inProgress: [], completed: [], levels: {}, error: err.message }, 502);
+        }
+      }
+      if (route === '/api/quest-reqs' && method === 'GET') {
+        try {
+          const result = await cached('wiki', 'quest-reqs-v1', week, force, async () => {
+            const reqUrl = 'https://runescape.wiki/api.php?action=query&titles=Module:Questreq/data&prop=revisions&rvprop=content&rvslots=main&format=json';
+            const bucketUrl = 'https://runescape.wiki/api.php?action=bucket&format=json&query=' +
+              encodeURIComponent("bucket('quest').select('page_name','requirement_skill_level').limit(500).run()");
+            const [reqJson, bucketJson] = await Promise.all([
+              (await upstream(reqUrl, { headers: wikiHeaders })).json(),
+              (await upstream(bucketUrl, { headers: wikiHeaders })).json(),
+            ]);
+            const pages = reqJson?.query?.pages || {};
+            const page = Object.values(pages)[0];
+            const luaText = page?.revisions?.[0]?.slots?.main?.['*'] || '';
+            const reqMap = parseQuestReqModule(luaText);
+            const rows = Array.isArray(bucketJson?.bucket) ? bucketJson.bucket : [];
+            return mergeQuestRequirements(reqMap, rows);
+          }, () => true);
+          return json(res, { ok: true, reqs: result.value, cached: result.cached, fetchedAt: result.fetchedAt });
+        } catch (err) {
+          return json(res, { ok: false, reqs: null, error: err.message }, 502);
         }
       }
       if (route === '/api/cache/clear' && method === 'POST') {

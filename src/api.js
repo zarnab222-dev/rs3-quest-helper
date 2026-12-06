@@ -188,6 +188,7 @@ export function createApiClient(baseUrl = '') {
     resetBridge: questName => bridgeCall('bridge/reset', send('POST', { questName: questName || null }), 4000),
     captureWindowFrame: () => bridgeCall('bridge/frame', {}, 6000),
     packWatchdog: envelope => bridgeCall('watchdog/pack', send('POST', { envelope }), 6000),
+    fetchQuestReqs: (opts = {}) => bridgeCall('quest-reqs' + (opts.force ? '?force=1' : ''), {}, 15000),
     async syncWikiSync(rsn, opts = {}) {
       rsn = String(rsn ?? '').trim();
       if (!rsn) return { ok: false, error: 'enter a RuneScape character name.' };
