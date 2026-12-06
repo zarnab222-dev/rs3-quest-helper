@@ -1330,26 +1330,16 @@ export async function bootApp(options = {}) {
 
     syncState = { state: 'syncing', message: `syncing ${name}…` };
     renderActiveView();
-    const wsPromise = api.syncWikiSync(name, { force }).catch(() => null);
-    try {
-      const res = await api.syncRuneMetrics(name, { force });
-      if (!res || !res.ok) {
-        throw new Error((res && res.error) || 'RuneMetrics profile unavailable or private');
-      }
-      const parsedQuests = parseRmPayload(
-        typeof res.questsRaw === 'string' ? res.questsRaw : JSON.stringify(res.questsRaw || {})
-      );
-      if (!parsedQuests) {
-        throw new Error('RuneMetrics returned no quests (check that profile is public)');
-      }
-      const levels = parseRmLevels(
-        typeof res.profileRaw === 'string' ? res.profileRaw : JSON.stringify(res.profileRaw || {})
-      );
-      rmStatuses = parsedQuests.statuses;
-      rmEligible = parsedQuests.eligible;
-      rmQuestPoints = parsedQuests.questPoints;
-      rmLevels = levels;
-      const ws = await wsPromise;
+    // WikiSync-first: live official plugin (sync.runescape.wiki) works reliably while RuneMetrics is often down/private.
+    // Only fall back to RuneMetrics when WikiSync has no quest data for this character.
+    let ws = null;
+    try { ws = await api.syncWikiSync(name, { force }); } catch { ws = null; }
+    const wsHasQuests = !!(ws && ws.ok && ws.quests && Object.keys(ws.quests).length > 0);
+    if (wsHasQuests) {
+      rmStatuses = Object.create(null);
+      rmEligible = null;
+      rmQuestPoints = null;
+      rmLevels = Object.create(null);
       applyWikiSyncData(ws, false, name);
       store.setCache('runemetrics', name.toLowerCase(), {
         statuses: rmStatuses,
@@ -1358,22 +1348,45 @@ export async function bootApp(options = {}) {
         levels: rmLevels,
       });
       const doneCount = Object.values(rmStatuses).filter((s) => s === 'COMPLETED').length;
-      const wsTag = ws && ws.ok ? ' · wikisync live' : '';
-      syncState = { state: 'ok', message: `${name} · ${doneCount} quests · ${rmQuestPoints || 0} qp${wsTag}` };
+      const activeCount = Array.isArray(ws.inProgress) ? ws.inProgress.length : 0;
+      syncState = { state: 'ok', message: `${name} · wikisync (${doneCount} done · ${activeCount} active)` };
+      homeView.showManualRmImport(false, name);
+      renderActiveView();
+      return;
+    }
+
+    try {
+      const res = await api.syncRuneMetrics(name, { force });
+      if (!res || !res.ok) {
+        throw new Error((res && res.error) || 'WikiSync & RuneMetrics unavailable for this character');
+      }
+      const parsedQuests = parseRmPayload(
+        typeof res.questsRaw === 'string' ? res.questsRaw : JSON.stringify(res.questsRaw || {})
+      );
+      if (!parsedQuests) {
+        throw new Error('no quest data returned from WikiSync or RuneMetrics');
+      }
+      const levels = parseRmLevels(
+        typeof res.profileRaw === 'string' ? res.profileRaw : JSON.stringify(res.profileRaw || {})
+      );
+      rmStatuses = parsedQuests.statuses;
+      rmEligible = parsedQuests.eligible;
+      rmQuestPoints = parsedQuests.questPoints;
+      rmLevels = levels;
+      applyWikiSyncData(ws, false, name);
+      store.setCache('runemetrics', name.toLowerCase(), {
+        statuses: rmStatuses,
+        eligible: rmEligible,
+        questPoints: rmQuestPoints,
+        levels: rmLevels,
+      });
+      const doneCount = Object.values(rmStatuses).filter((s) => s === 'COMPLETED').length;
+      syncState = { state: 'ok', message: `${name} · ${doneCount} quests · ${rmQuestPoints || 0} qp` };
       homeView.showManualRmImport(false, name);
     } catch (err) {
-      const ws = await wsPromise;
-      if (ws && ws.ok && ws.quests) {
-        applyWikiSyncData(ws, false, name);
-        const doneCount = Object.values(rmStatuses || {}).filter((s) => s === 'COMPLETED').length;
-        const activeCount = Array.isArray(ws.inProgress) ? ws.inProgress.length : 0;
-        syncState = { state: 'ok', message: `${name} · wikisync live (${doneCount} done · ${activeCount} in progress)` };
-        homeView.showManualRmImport(false, name);
-      } else {
-        syncState = { state: 'error', message: err && err.message ? err.message : 'sync failed' };
-        if (!api.isCompanionAvailable()) {
-          homeView.showManualRmImport(true, name);
-        }
+      syncState = { state: 'error', message: err && err.message ? err.message : 'sync failed' };
+      if (!api.isCompanionAvailable()) {
+        homeView.showManualRmImport(true, name);
       }
     }
     renderActiveView();

@@ -244,7 +244,7 @@ export function createHomeView(containerEl, handlers) {
   rsnInput.spellcheck = false;
   rsnInput.maxLength = 12;
   rsnInput.placeholder = 'runescape name';
-  rsnInput.title = 'your in-game name, used to fetch quest completion from runemetrics';
+  rsnInput.title = 'your in-game name, used to sync live quest progress and skills from WikiSync';
   rsnInput.setAttribute('aria-label', 'runescape name');
   const rsnGo = button('btn btn-primary', '⟳ sync', 'fetch your quest statuses (shift-click forces a fresh fetch)');
   rsnRow.appendChild(rsnInput);

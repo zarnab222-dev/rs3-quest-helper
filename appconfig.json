@@ -1,6 +1,6 @@
 {
-	"appName": "RS3 Quest Helper",
-	"description": "Step-by-step quest quick guides with progress tracking and on-screen step overlay.",
+	"appName": "RS3 Quest Helper (Local)",
+	"description": "Bespoke local RS3 Quest Helper with Watchdog beacons, WikiSync, and overlay.",
 	"appUrl": "./index.html",
 	"configUrl": "./appconfig.json",
 	"iconUrl": "./icon.png",
